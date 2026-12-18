@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-Borsa İstanbul (BIST) Mobil Karar Destek & Risk Yönetimi Sistemi (main-v3.py)
+Borsa İstanbul (BIST) Mobil Karar Destek & Risk Yönetimi Sistemi (main-v4.py)
 - Tek Karar Merkezi (Single Source of Truth): Üst rozet, Risk kartı ve Strateji raporu %100 tutarlıdır.
 - 4 Aşamalı Kesin Güvenlik Kapısı:
   1) Trend Gücü: ADX >= 20 (Yatay piyasada AL üretmez)
   2) Endeks Koruması: BIST 100 >= MA50 (Düşen endekste AL üretmez)
-  3) Aşırı Alım Koruması: 45 <= RSI <= 68 (Tepeden alımı engeller)
+  3) Aşırı Alım Koruması: 40 <= RSI <= 68 (Tepeden alımı engeller)
   4) Hacim & R/R Onayı: Hacim >= 1.10x ve Getiri/Risk (R/R) >= 1.50
-- Hizalı Destek/Stop-Loss ve Direnç/Hedef seviyeleri + Son Bar Tarih/Fiyat doğrulaması.
+- Şeffaf Seviye Kartları: Stop-Loss, İlk Direnç (Kırılım Eşiği) ve Ana Hedef yan yana gösterilir.
+- CLV Para Akışı Formül Şeffaflığı ve 4 Panelli (Fiyat, Hacim, RSI, MACD) Teknik Grafik.
 """
 
 import logging
@@ -227,7 +228,7 @@ def get_bist100_status() -> dict:
         return {"bullish": True, "msg": "BIST 100 kontrolü pas geçildi"}
 
 # =============================================================================
-# 3. TEK MERKEZLİ KARAR, HİZALI STOP/HEDEF VE 4 AŞAMALI SİNYAL KAPISI
+# 3. TEK MERKEZLİ KARAR, ŞEFFAF SEVİYE KARTLARI VE 4 AŞAMALI SİNYAL KAPISI
 # =============================================================================
 def run_full_analysis(symbol: str) -> dict | None:
     df = get_historical_data(symbol)
@@ -272,7 +273,7 @@ def run_full_analysis(symbol: str) -> dict | None:
     macd_val = float(df["macd"].iloc[-1])
     macd_sig = float(df["macd_signal"].iloc[-1])
 
-    # Para Akışı & Alıcı/Satıcı Baskısı
+    # Para Akışı & Alıcı/Satıcı Baskısı (10 Günlük CLV Hacim Ağırlığı)
     bar_range = np.maximum((high_s - low_s).values, 1e-6)
     clv = (((close_s - low_s) - (high_s - close_s)).values) / bar_range
     signed_vol = clv * vol_s.values
@@ -280,7 +281,6 @@ def run_full_analysis(symbol: str) -> dict | None:
     flow_index = float(np.tanh((np.sum(signed_vol[-10:]) / recent_vol) * 2.0))
     buy_pct = float(np.clip((flow_index + 1.0) / 2.0 * 100.0, 5.0, 95.0))
     sell_pct = 100.0 - buy_pct
-    smart_score = int(round(buy_pct))
 
     # Hacim Normalizasyonu
     last_vol = float(vol_s.iloc[-1])
@@ -289,19 +289,17 @@ def run_full_analysis(symbol: str) -> dict | None:
     avg_turnover = avg_vol_20 * close
     low_liquidity = avg_turnover < 25_000_000
 
-    # HİZALI DESTEK/STOP-LOSS VE DİRENÇ/HEDEF (İç çelişkiyi tamamen kaldırır)
+    # Şeffaf Destek, İlk Direnç, Stop-Loss ve Ana Hedef Seviyeleri
     raw_support_20 = float(low_s.tail(20).min())
     raw_resist_20 = float(high_s.tail(20).max())
     safe_atr = atr if atr > 0 else close * 0.025
 
-    # Stop-Loss: Ana desteğin %1.5 altı ile ATR tabanlı stop arasında güvenli ve tek seviye
     atr_stop = close - 1.8 * safe_atr
     support_stop = raw_support_20 * 0.985
     stop_loss = max(atr_stop, support_stop)
     if stop_loss >= close * 0.98:
         stop_loss = close - 1.5 * safe_atr
 
-    # Hedef (TP): 20 günlük direnç veya en az 1.5x R/R verecek teknik hedef
     min_rr_target = close + 1.5 * (close - stop_loss)
     take_profit = max(raw_resist_20, min_rr_target)
     rr = float(np.clip((take_profit - close) / max(close - stop_loss, 0.01), 0.1, 5.0))
@@ -381,7 +379,6 @@ def run_full_analysis(symbol: str) -> dict | None:
     if rr < 1.50:
         engel_sebepleri.append(f"Düşük Getiri/Risk (R/R: {rr:.2f} < 1.50)")
 
-    # Üst Rozet, Kâr Koruma ve Aksiyon %100 Aynı Karara Bağlanır
     if low_liquidity:
         signal, sig_color = "⚠️ SIĞ TAHTA / UZAK DUR", "#D84315"
         aksiyon = "UZAK DUR (LİKİDİTE DÜŞÜK)"
@@ -400,7 +397,7 @@ def run_full_analysis(symbol: str) -> dict | None:
         kar_koruma = f"🟢 Stop ({stop_loss:.2f} ₺) ile kademeli alım"
     else:
         signal, sig_color = "🟡 BEKLE / İZLE", "#EF6C00"
-        aksiyon = "İZLE (YENİ ALIM İÇİN TEYİT BEKLE)"
+        aksiyon = f"İZLE ({raw_resist_20:.2f} ₺ ÜZERİ TEYİT BEKLE)"
         kar_koruma = f"🟡 Mevcutsa {stop_loss:.2f} ₺ stop ile izle"
 
     if low_liquidity:
@@ -408,7 +405,7 @@ def run_full_analysis(symbol: str) -> dict | None:
     elif change_pct > 1.5 and vol_ratio < 0.75:
         hacim_yorum = "⚠️ HACİMSİZ YÜKSELİŞ (BOĞA TUZAĞI RİSKİ)"
     elif change_pct > 0.5 and vol_ratio >= 1.15:
-        hacim_yorum = "🚀 HACİM ONAYLI YÜKSELİŞ"
+        hacim_yorum = "🚀 GÜN İÇİ HACİMLİ YÜKSELİŞ"
     elif change_pct < -1.0 and vol_ratio >= 1.15:
         hacim_yorum = "🔻 YÜKSEK HACİMLİ SATIŞ BASKISI"
     else:
@@ -416,10 +413,10 @@ def run_full_analysis(symbol: str) -> dict | None:
 
     rejim_baslik = "YÜKSELİŞ TRENDİ" if (close > ma50 and adx >= 20) else "YATAY / KARARSIZ REJİM"
     rapor = (
-        f"**{rejim_baslik}:** Para akışı {'pozitif giriş' if flow_index >= 0 else 'satış çıkışı'} "
-        f"göstermekte (Flow: {flow_index:.3f}, Karne: **{grade}**). "
+        f"**{rejim_baslik}:** 10 günlük hacim ağırlıklı para akışı {'pozitif giriş' if flow_index >= 0 else 'satış çıkışı'} "
+        f"göstermekte (CLV Flow: {flow_index:.3f}, Karne: **{grade}**). "
         f"Teknik Stop-Loss seviyesi **{stop_loss:.2f} ₺** (20G dip: {raw_support_20:.2f} ₺), "
-        f"ilk hedef seviyesi **{take_profit:.2f} ₺** (20G tepe: {raw_resist_20:.2f} ₺) olarak hizalanmıştır."
+        f"ilk kırılım direnci **{raw_resist_20:.2f} ₺** ve ana teknik hedef **{take_profit:.2f} ₺** olarak hesaplanmıştır."
     )
     if engel_sebepleri:
         rapor += f" 🛡️ **Alım Kilidi Aktif:** {', '.join(engel_sebepleri)}."
@@ -437,7 +434,7 @@ def run_full_analysis(symbol: str) -> dict | None:
         "grade": grade,
         "buy_pct": buy_pct,
         "sell_pct": sell_pct,
-        "smart_score": smart_score,
+        "raw_resist_20": raw_resist_20,
         "stop_loss": stop_loss,
         "take_profit": take_profit,
         "rr": rr,
@@ -457,9 +454,9 @@ def run_full_analysis(symbol: str) -> dict | None:
     }
 
 # =============================================================================
-# 4. 4 PANELLİ MODERN GRAFİK (SON BAR ETİKETLİ)
+# 4. 4 PANELLİ MODERN GRAFİK (SON BAR ETİKETLİ & DİRENÇ ÇİZGİLİ)
 # =============================================================================
-def plot_mobile_chart(df: pd.DataFrame, stop_val: float, target_val: float, last_date: str, last_close: float):
+def plot_mobile_chart(df: pd.DataFrame, stop_val: float, resist_val: float, target_val: float, last_date: str, last_close: float):
     fig = make_subplots(
         rows=4, cols=1,
         shared_xaxes=True,
@@ -475,6 +472,7 @@ def plot_mobile_chart(df: pd.DataFrame, stop_val: float, target_val: float, last
     fig.add_trace(go.Scatter(x=df.index, y=df["ma200"], name="MA 200", line=dict(color="#FFD54F", width=1.4)), row=1, col=1)
 
     fig.add_hline(y=stop_val, line_dash="dash", line_color="#FF5252", row=1, col=1)
+    fig.add_hline(y=resist_val, line_dash="dot", line_color="#4FC3F7", row=1, col=1)
     fig.add_hline(y=target_val, line_dash="dash", line_color="#00E676", row=1, col=1)
 
     vol_colors = ["#00E676" if c >= o else "#FF5252" for c, o in zip(df["close"], df["open"])]
@@ -567,6 +565,7 @@ def main():
             </div>
             """, unsafe_allow_html=True)
 
+            # 3x3 Şeffaf KPI Izgarası (Stop-Loss, İlk Direnç ve Ana Hedef yan yana)
             st.markdown(f"""
             <div class="kpi-grid">
                 <div class="kpi-card">
@@ -582,28 +581,28 @@ def main():
                     <div class="kpi-value">{res['grade']} ({res['score']})</div>
                 </div>
                 <div class="kpi-card">
-                    <div class="kpi-label">🌊 Para Akışı</div>
+                    <div class="kpi-label">🌊 CLV Akış</div>
                     <div class="kpi-value">%{res['buy_pct']:.1f}</div>
-                </div>
-                <div class="kpi-card">
-                    <div class="kpi-label">💼 Akıllı Para</div>
-                    <div class="kpi-value">{res['smart_score']}/100</div>
                 </div>
                 <div class="kpi-card">
                     <div class="kpi-label">⚖️ R/R Oranı</div>
                     <div class="kpi-value">{res['rr']:.2f}</div>
                 </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">🚨 Tepe Riski</div>
+                    <div class="kpi-value">%{res['tepe_riski']}</div>
+                </div>
                 <div class="kpi-card" style="border-color:#FF5252;">
                     <div class="kpi-label">🛑 Stop-Loss</div>
                     <div class="kpi-value" style="color:#FF8A80 !important;">{res['stop_loss']:.2f} ₺</div>
                 </div>
-                <div class="kpi-card" style="border-color:#00E676;">
-                    <div class="kpi-label">🎯 Hedef</div>
-                    <div class="kpi-value" style="color:#B9F6CA !important;">{res['take_profit']:.2f} ₺</div>
+                <div class="kpi-card" style="border-color:#4FC3F7;">
+                    <div class="kpi-label">🧱 İlk Direnç</div>
+                    <div class="kpi-value" style="color:#81D4FA !important;">{res['raw_resist_20']:.2f} ₺</div>
                 </div>
-                <div class="kpi-card">
-                    <div class="kpi-label">🚨 Tepe Riski</div>
-                    <div class="kpi-value">%{res['tepe_riski']}</div>
+                <div class="kpi-card" style="border-color:#00E676;">
+                    <div class="kpi-label">🎯 Ana Hedef</div>
+                    <div class="kpi-value" style="color:#B9F6CA !important;">{res['take_profit']:.2f} ₺</div>
                 </div>
             </div>
             """, unsafe_allow_html=True)
@@ -638,8 +637,11 @@ def main():
                     <span style="color:#00E676;">🟢 Alıcı: %{res['buy_pct']:.1f}</span>
                     <span style="color:#FF5252;">🔴 Satıcı: %{res['sell_pct']:.1f}</span>
                 </div>
-                <div style="width:100%; height:8px; background:#FF5252; border-radius:4px; overflow:hidden;">
+                <div style="width:100%; height:8px; background:#FF5252; border-radius:4px; overflow:hidden; margin-bottom:6px;">
                     <div style="width:{res['buy_pct']:.1f}%; height:100%; background:#00E676;"></div>
+                </div>
+                <div style="font-size:10.5px; color:#78909C;">
+                    ℹ️ Alıcı/Satıcı oranı, son 10 günlük CLV (Kapanış Konum Değeri) hacim ağırlığından hesaplanan tahmini baskıdır.
                 </div>
             </div>
             """, unsafe_allow_html=True)
@@ -648,7 +650,7 @@ def main():
             st.info(res["rapor"])
 
             st.markdown("#### 📈 Teknik Grafik (Son 75 Gün)")
-            plot_mobile_chart(res["df"], res["stop_loss"], res["take_profit"], res["last_bar_date"], res["close"])
+            plot_mobile_chart(res["df"], res["stop_loss"], res["raw_resist_20"], res["take_profit"], res["last_bar_date"], res["close"])
 
     with sekme2:
         render_portfoy_sekmesi()
