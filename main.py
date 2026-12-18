@@ -1,6 +1,8 @@
- # -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
 Borsa İstanbul (BIST) Mobil Karar Destek & Risk Yönetimi Sistemi (main-v5.py)
+- Önbelleksiz / zorla tazeleme destekli anlık & son kapanış referansı
+- karar_motoru.py ile fail-closed BIST 100, gerçek R/R ve shift(1) hacim analizi
 """
 
 import logging
@@ -129,7 +131,7 @@ st.markdown("""
     }
     .block-container {
         padding-top: 3.2rem !important;
-        padding-bottom: 2.5rem !important;
+        padding-bottom: 4.5rem !important;
         padding-left: 0.7rem !important;
         padding-right: 0.7rem !important;
         max-width: 100% !important;
@@ -164,11 +166,16 @@ def get_elapsed_session_ratio() -> float | None:
     return (cur_m - start_m) / (end_m - start_m)
 
 
-def get_isyatirim_price(symbol: str) -> float | None:
+def get_isyatirim_snapshot(symbol: str) -> tuple[float | None, float | None]:
+    """Döner: (son_fiyat, yuzde_fark)"""
     try:
         url = "https://www.isyatirim.com.tr/tr-tr/analiz/hisse/Sayfalar/default.aspx"
-        headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", "Cache-Control": "no-cache"}
-        resp = requests.get(url, headers=headers, timeout=5)
+        headers = {
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        }
+        resp = requests.get(url, headers=headers, timeout=6)
         if resp.status_code == 200:
             tables = pd.read_html(StringIO(resp.text))
             if tables:
@@ -179,40 +186,54 @@ def get_isyatirim_price(symbol: str) -> float | None:
                 if not row.empty:
                     fiyat_kol = "Son (TL)" if "Son (TL)" in df_p.columns else "Son"
                     raw_val = str(row[fiyat_kol].values[0]) if fiyat_kol in df_p.columns else str(row.iloc[0, 1])
-                    val = float(raw_val.replace(".", "").replace(",", ".").strip())
-                    return val if val > 0 else None
+                    price = float(raw_val.replace(".", "").replace(",", ".").strip())
+
+                    pct_val = None
+                    for col_name in ["% Fark", "Günlük %", "Fark %"]:
+                        if col_name in df_p.columns:
+                            raw_pct = str(row[col_name].values[0]).replace("%", "").replace(",", ".").strip()
+                            pct_val = float(raw_pct)
+                            break
+                    return (price if price > 0 else None), pct_val
     except Exception:
         pass
-    return None
+    return None, None
 
 
-def get_live_price(symbol: str) -> tuple[float | None, str, bool]:
+def get_live_price(symbol: str, bust: int = 0) -> tuple[float | None, float | None, str, bool]:
+    _ = bust
     yf_sym = symbol if symbol.endswith(".IS") else f"{symbol}.IS"
     market_open = is_market_open()
 
-    live_is = get_isyatirim_price(symbol)
-    if live_is and live_is > 0:
-        return (live_is, "Anlık (İş Yatırım)", True) if market_open else (live_is, "Kesin Kapanış (BIST)", False)
+    is_price, is_pct = get_isyatirim_snapshot(symbol)
+    if is_price and is_price > 0:
+        if market_open:
+            return is_price, is_pct, "Anlık (İş Yatırım)", True
+        return is_price, is_pct, "Son Kapanış Referansı (İş Yatırım)", False
 
-    if not market_open:
+    if market_open:
         try:
-            df_d = normalize_ohlcv(yf.download(yf_sym, period="5d", interval="1d", auto_adjust=True, progress=False))
-            if df_d is not None:
-                return float(df_d["Close"].iloc[-1]), "Kesin Kapanış (Yahoo)", False
+            raw_m = yf.download(yf_sym, period="1d", interval="1m", auto_adjust=True, progress=False)
+            df_m = normalize_ohlcv(raw_m)
+            if df_m is not None and not df_m.empty:
+                return float(df_m["Close"].iloc[-1]), None, "Canlı 1dk (Yahoo)", True
         except Exception:
             pass
 
     try:
-        df_m = normalize_ohlcv(yf.download(yf_sym, period="1d", interval="1m", auto_adjust=True, progress=False))
-        if df_m is not None:
-            return float(df_m["Close"].iloc[-1]), "Canlı 1dk (Yahoo)", True
+        raw_d = yf.download(yf_sym, period="5d", interval="1d", auto_adjust=True, progress=False)
+        df_d = normalize_ohlcv(raw_d)
+        if df_d is not None and not df_d.empty:
+            return float(df_d["Close"].iloc[-1]), None, "Kapanış (Yahoo)", False
     except Exception:
         pass
-    return None, "Günlük Bar", False
+
+    return None, None, "Günlük Bar", False
 
 
-@st.cache_data(ttl=120)
-def get_historical_data(symbol: str) -> pd.DataFrame | None:
+@st.cache_data(ttl=15, show_spinner=False)
+def get_historical_data(symbol: str, bust: int = 0) -> pd.DataFrame | None:
+    _ = bust
     yf_sym = symbol if symbol.endswith(".IS") else f"{symbol}.IS"
     try:
         raw = yf.download(yf_sym, period="1y", interval="1d", auto_adjust=True, progress=False)
@@ -221,8 +242,9 @@ def get_historical_data(symbol: str) -> pd.DataFrame | None:
         return None
 
 
-@st.cache_data(ttl=300)
-def get_bist100_status() -> dict:
+@st.cache_data(ttl=30, show_spinner=False)
+def get_bist100_status(bust: int = 0) -> dict:
+    _ = bust
     try:
         raw_xu = yf.download("XU100.IS", period="4mo", interval="1d", auto_adjust=True, progress=False)
         return evaluate_market_filter(raw_xu)
@@ -230,16 +252,24 @@ def get_bist100_status() -> dict:
         return evaluate_market_filter(None)
 
 
-def run_full_analysis(symbol: str) -> dict | None:
-    df = get_historical_data(symbol)
+def run_full_analysis(symbol: str, bust: int = 0) -> dict | None:
+    df = get_historical_data(symbol, bust)
     if df is None or len(df) < 35:
         return None
 
-    live_p, kaynak, is_intraday = get_live_price(symbol)
-    prev_close = float(df["Close"].iloc[-2]) if len(df) >= 2 else float(df["Close"].iloc[-1])
-    active_close = float(live_p) if (live_p and live_p > 0) else float(df["Close"].iloc[-1])
-    change_pct = ((active_close - prev_close) / prev_close) * 100 if prev_close > 0 else 0.0
+    live_p, live_pct, kaynak, is_intraday = get_live_price(symbol, bust)
+    bar_close = float(df["Close"].iloc[-1])
+    prev_close = float(df["Close"].iloc[-2]) if len(df) >= 2 else bar_close
+
+    active_close = float(live_p) if (live_p and live_p > 0) else bar_close
+    if live_pct is not None and np.isfinite(live_pct):
+        change_pct = float(live_pct)
+    else:
+        change_pct = ((active_close - prev_close) / prev_close) * 100 if prev_close > 0 else 0.0
+
     last_bar_date = df.index[-1].strftime("%d.%m.%Y")
+    price_gap_pct = abs(active_close - bar_close) / bar_close * 100 if bar_close > 0 else 0.0
+    stale_bar_warning = (not is_intraday) and (price_gap_pct >= 1.0)
 
     close_s = df["Close"]
     high_s = df["High"]
@@ -286,7 +316,7 @@ def run_full_analysis(symbol: str) -> dict | None:
     else:
         tepe_riski, tepe_durum = int(np.clip((rsi - 55) * 1.5, 0, 35)), "🟢 Normal Bölge"
 
-    bist = get_bist100_status()
+    bist = get_bist100_status(bust)
     score = 50.0
     if ma50 is not None and active_close > ma50:
         score += 10
@@ -338,6 +368,8 @@ def run_full_analysis(symbol: str) -> dict | None:
         engel_sebepleri.append(f"Hacim Teyidi Eksik ({vr:.2f}x < 1.10x)")
     if rr < 1.50:
         engel_sebepleri.append(f"Düşük Gerçek R/R ({rr:.2f} < 1.50)")
+    if stale_bar_warning:
+        engel_sebepleri.append(f"Bar Farkı ({bar_close:.2f} ₺ vs {active_close:.2f} ₺)")
 
     bearish_breakdown = bool(ma50 is not None and active_close < ma50 and vol_info["clv_flow"] < -0.15)
     core_signal = decide_signal(
@@ -393,6 +425,8 @@ def run_full_analysis(symbol: str) -> dict | None:
         f"Stop-Loss **{stop_loss:.2f} ₺** (20G dip: {raw_support_20:.2f} ₺), direnç **{raw_resist_20:.2f} ₺**, "
         f"gerçek R/R **{rr:.2f}**, hedef **{take_profit:.2f} ₺**."
     )
+    if stale_bar_warning:
+        rapor += f" ⚠️ Grafik barı ({bar_close:.2f} ₺, {last_bar_date}) güncel referans fiyatla ({active_close:.2f} ₺) tam eşleşmiyor."
     if rr < 1.50:
         rapor += " ⚠️ Gerçek teknik hedefe göre R/R 1.50 altında."
     if engel_sebepleri:
@@ -401,6 +435,8 @@ def run_full_analysis(symbol: str) -> dict | None:
     return {
         "df": chart_df,
         "last_bar_date": last_bar_date,
+        "bar_close": bar_close,
+        "stale_bar_warning": stale_bar_warning,
         "symbol": symbol,
         "kaynak": kaynak,
         "is_intraday": is_intraday,
@@ -483,6 +519,8 @@ def main():
 
     if "aktif_hisse" not in st.session_state:
         st.session_state.aktif_hisse = ""
+    if "cache_bust" not in st.session_state:
+        st.session_state.cache_bust = 0
 
     sekme1, sekme2, sekme3, sekme4 = st.tabs(["🔍 ANALİZ", "💼 PORTFÖY", "📡 RADAR", "🛡️ LOT HESAPLA"])
 
@@ -495,13 +533,21 @@ def main():
 
         if analiz_btn and hisse_girdi.strip():
             st.session_state.aktif_hisse = hisse_girdi.strip().upper().replace(".IS", "")
+            st.session_state.cache_bust += 1
+
+        if st.button("🔄 Önbelleği Sıfırla ve Yeniden Çek"):
+            st.cache_data.clear()
+            st.session_state.cache_bust += 1
+            st.rerun()
 
         sembol = st.session_state.aktif_hisse
+        bust = st.session_state.cache_bust
+
         if not sembol:
             st.info("👆 Analiz etmek istediğiniz BIST hisse kodunu yukarıdaki kutuya yazıp **Analiz Et / Güncelle** butonuna dokunun.")
         else:
-            with st.spinner(f"{sembol} canlı verileri analiz ediliyor..."):
-                res = run_full_analysis(sembol)
+            with st.spinner(f"{sembol} güncel verileri analiz ediliyor..."):
+                res = run_full_analysis(sembol, bust)
 
             if not res:
                 st.error(f"❌ **{sembol}** için veri alınamadı.")
@@ -521,6 +567,9 @@ def main():
                     </div>
                 </div>
                 """, unsafe_allow_html=True)
+
+                if res["stale_bar_warning"]:
+                    st.warning(f"Bar verisi ({res['bar_close']:.2f} ₺, {res['last_bar_date']}) referans fiyatla ({res['close']:.2f} ₺) arasında fark gösteriyor.")
 
                 st.caption(f"🌐 Piyasa Filtresi: {res['bist_msg']}")
                 st.markdown(f'<div style="background:{res["sig_color"]}; padding:12px; border-radius:10px; text-align:center; font-weight:900; font-size:16px; color:#FFF; margin:6px 0;">🚦 {res["signal"]}</div>', unsafe_allow_html=True)
@@ -571,14 +620,14 @@ def main():
                         <span>Ort. Göre: <b>{vol_ratio_text}</b></span>
                     </div>
                     <div style="display:flex; justify-content:space-between; font-size:12px; font-weight:700; margin-bottom:4px;">
-                        <span style="color:#00E676;">🟢 CLV Alım Yönlü Baskı: %{res['buy_pct']:.1f}</span>
-                        <span style="color:#FF5252;">🔴 CLV Satım Yönlü Baskı: %{res['sell_pct']:.1f}</span>
+                        <span style="color:#00E676;">🟢 CLV Alım Baskısı: %{res['buy_pct']:.1f}</span>
+                        <span style="color:#FF5252;">🔴 CLV Satım Baskısı: %{res['sell_pct']:.1f}</span>
                     </div>
                     <div style="width:100%; height:8px; background:#FF5252; border-radius:4px; overflow:hidden; margin-bottom:6px;">
                         <div style="width:{res['buy_pct']:.1f}%; height:100%; background:#00E676;"></div>
                     </div>
                     <div style="font-size:10.5px; color:#78909C;">
-                        ℹ️ CLV baskısı son 10 günlük kapanış konum değerinden türetilen tahmindir; gerçek aracı kurum/AKD takası değildir.
+                        ℹ️ CLV baskısı son 10 günlük kapanış konum değerinden türetilen tahmindir; gerçek AKD/takas değildir.
                     </div>
                 </div>
                 """, unsafe_allow_html=True)
