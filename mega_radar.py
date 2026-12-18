@@ -1,31 +1,26 @@
 # -*- coding: utf-8 -*-
 """
-Mega Radar - Mobil Uyumlu BIST Hisse Tarama Motoru (mega_radar.py)
-- Belirlenen hisse listesini (BIST 30 veya özel takip listesi) tek tuşla tarar.
-- BIST 100 endeks koruması, hacim patlaması tespiti, ATR Stop-Loss ve R/R oranı hesaplar.
-- iPhone Safari dostu kompakt mobil kart tasarımı.
+Mega Radar v2 - Tüm BIST Paralel Tarama Motoru (mega_radar.py)
+- Tüm BIST hisselerini (bist_hisseler.csv + İş Yatırım canlı tablosu), BIST 30'u veya özel listenizi tarar.
+- ThreadPoolExecutor ile 10 paralel koldan hızlı tarama yapar; iPhone Safari'nin donmasını önler.
+- Sığ tahtaları (25M TL altı hacim) eler, BIST 100 koruması ve ATR Stop-Loss hesaplar.
 """
 
+import os
 import logging
-from datetime import datetime
 import requests
 from io import StringIO
-
-try:
-    from zoneinfo import ZoneInfo
-except ImportError:
-    from backports import zoneinfo as ZoneInfo
-
-logging.getLogger("streamlit.runtime.scriptrunner.script_runner").setLevel(logging.CRITICAL)
-
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
 import ta
 import yfinance as yf
 import streamlit as st
 
+logging.getLogger("streamlit.runtime.scriptrunner.script_runner").setLevel(logging.CRITICAL)
+
 # =============================================================================
-# 1. VARSAYILAN BIST 30 TARAMA LİSTESİ
+# 1. HİSSE LİSTESİ KAYNAKLARI
 # =============================================================================
 DEFAULT_BIST30 = [
     "AEFES", "AKBNK", "ALARK", "ASELS", "ASTOR", "BIMAS", "BRSAN", "DOAS",
@@ -34,9 +29,6 @@ DEFAULT_BIST30 = [
     "PGSUS", "SAHOL", "SASA", "SISE", "TCELL", "THYAO", "TOASO", "TUPRS", "YKBNK"
 ]
 
-# =============================================================================
-# 2. YARDIMCI VERİ VE İNDİKATÖR FONKSİYONLARI
-# =============================================================================
 def _clean_df(df: pd.DataFrame) -> pd.DataFrame:
     if df is not None and not df.empty:
         df = df.copy()
@@ -62,12 +54,12 @@ def get_bist100_bullish() -> bool:
         return True
 
 def get_isyatirim_all_prices() -> dict:
-    """Tek istekte tüm BIST hisselerinin güncel fiyatını sözlük olarak döner (Çok hızlı tarama için)."""
+    """Tek istekte tüm BIST hisselerinin güncel fiyatını sözlük olarak döner."""
     prices = {}
     try:
         url = "https://www.isyatirim.com.tr/tr-tr/analiz/hisse/Sayfalar/default.aspx"
         headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)"}
-        resp = requests.get(url, headers=headers, timeout=6)
+        resp = requests.get(url, headers=headers, timeout=8)
         if resp.status_code == 200:
             tables = pd.read_html(StringIO(resp.text))
             if tables:
@@ -75,7 +67,9 @@ def get_isyatirim_all_prices() -> dict:
                 df_p.columns = [str(c).strip() for c in df_p.columns]
                 fiyat_kol = "Son (TL)" if "Son (TL)" in df_p.columns else "Son"
                 for _, row in df_p.iterrows():
-                    kod = str(row.iloc[0]).strip().upper()
+                    kod = str(row.iloc[0]).strip().upper().replace(".IS", "")
+                    if not kod.isalnum() or len(kod) < 3 or len(kod) > 6:
+                        continue
                     raw_val = str(row[fiyat_kol]) if fiyat_kol in df_p.columns else str(row.iloc[1])
                     raw_val = raw_val.replace(".", "").replace(",", ".").strip()
                     try:
@@ -88,10 +82,35 @@ def get_isyatirim_all_prices() -> dict:
         pass
     return prices
 
-def scan_single_stock(symbol: str, live_price: float | None, bist_bullish: bool) -> dict | None:
+def get_all_bist_symbols(live_prices: dict) -> list:
+    """Önce canlı tablodan, yoksa depodaki bist_hisseler.csv dosyasından tüm BIST hisselerini toplar."""
+    symbols = set(live_prices.keys())
+
+    # Deponuzdaki bist_hisseler.csv dosyasını da kontrol et
+    csv_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bist_hisseler.csv")
+    if os.path.isfile(csv_path):
+        try:
+            df_csv = pd.read_csv(csv_path)
+            for col in df_csv.columns:
+                for val in df_csv[col].dropna():
+                    kod = str(val).strip().upper().replace(".IS", "")
+                    if kod.isalnum() and 3 <= len(kod) <= 6:
+                        symbols.add(kod)
+                break
+        except Exception:
+            pass
+
+    if not symbols:
+        return DEFAULT_BIST30
+    return sorted(list(symbols))
+
+# =============================================================================
+# 2. TEK HİSSE TARAMA MOTORU (PARALEL ÇALIŞMAYA UYGUN)
+# =============================================================================
+def scan_single_stock(symbol: str, live_price: float | None, bist_bullish: bool, min_hacim_tl: float = 25_000_000) -> dict | None:
     yf_sym = f"{symbol}.IS" if not symbol.endswith(".IS") else symbol
     try:
-        df = yf.download(yf_sym, period="6mo", interval="1d", auto_adjust=True, progress=False)
+        df = yf.download(yf_sym, period="4mo", interval="1d", auto_adjust=True, progress=False, threads=False)
         df = _clean_df(df)
         if df is None or len(df) < 35:
             return None
@@ -108,6 +127,13 @@ def scan_single_stock(symbol: str, live_price: float | None, bist_bullish: bool)
         vol_ser = df["volume"]
 
         close = float(close_ser.iloc[-1])
+        avg_vol_20 = float(vol_ser.rolling(20, min_periods=1).mean().iloc[-1])
+        avg_turnover = avg_vol_20 * close
+
+        # Sığ tahtaları baştan ele (Sermaye koruma filtresi)
+        if avg_turnover < min_hacim_tl:
+            return None
+
         prev_close = float(close_ser.iloc[-2])
         change_pct = ((close - prev_close) / prev_close) * 100 if prev_close > 0 else 0.0
 
@@ -116,19 +142,14 @@ def scan_single_stock(symbol: str, live_price: float | None, bist_bullish: bool)
         atr = float(ta.volatility.AverageTrueRange(high=high_ser, low=low_ser, close=close_ser, window=14, fillna=True).average_true_range().iloc[-1])
         ma50 = float(close_ser.rolling(50, min_periods=1).mean().iloc[-1])
 
-        # Para Akışı (CLV bazlı)
         bar_range = np.maximum((high_ser - low_ser).values, 1e-6)
         clv = (((close_ser - low_ser) - (high_ser - close_ser)).values) / bar_range
         signed_vol = clv * vol_ser.values
         recent_vol = float(np.sum(vol_ser.values[-10:])) + 1e-9
         flow_index = float(np.tanh((np.sum(signed_vol[-10:]) / recent_vol) * 2.0))
 
-        # Hacim Oranı
-        avg_vol_20 = float(vol_ser.rolling(20, min_periods=1).mean().iloc[-1])
         vol_ratio = float(vol_ser.iloc[-1]) / max(avg_vol_20, 1.0)
-        avg_turnover = avg_vol_20 * close
 
-        # Stop & Hedef & R/R
         destek_20 = float(low_ser.tail(20).min())
         direnc_20 = float(high_ser.tail(20).max())
         safe_atr = atr if atr > 0 else close * 0.025
@@ -139,7 +160,6 @@ def scan_single_stock(symbol: str, live_price: float | None, bist_bullish: bool)
 
         rr = float(np.clip((take_profit - close) / max(close - stop_loss, 0.01), 0.1, 5.0))
 
-        # Skorlama
         score = 50.0
         if close > ma50:
             score += 10
@@ -152,8 +172,6 @@ def scan_single_stock(symbol: str, live_price: float | None, bist_bullish: bool)
         score += flow_index * 20
         if vol_ratio >= 1.3 and change_pct > 0:
             score += 8
-        if avg_turnover < 25_000_000:
-            score -= 12
         if not bist_bullish:
             score -= 8
 
@@ -213,54 +231,75 @@ def render_mega_radar():
         </style>
     """, unsafe_allow_html=True)
 
-    st.markdown("### 📡 Mega Radar (Otomatik Tarayıcı)")
+    st.markdown("### 📡 Mega Radar (Tüm BIST Tarayıcı)")
 
     liste_secimi = st.radio(
-        "Tarama Listesi Seçin:",
-        ["BIST 30 Hisseleri", "Özel Takip Listem"],
+        "Tarama Kapsamı:",
+        ["Tüm BIST (550+ Hisse)", "BIST 30", "Özel Liste"],
         horizontal=True
     )
 
-    if liste_secimi == "Özel Takip Listem":
+    ozel_input = ""
+    if liste_secimi == "Özel Liste":
         ozel_input = st.text_input(
             "Hisse Kodlarını Virgülle Yazın:",
             value="THYAO, ASELS, MIATK, TUPRS, KCHOL, BIMAS, EREGL, SASA"
         )
-        taranacak_liste = [k.strip().upper().replace(".IS", "") for k in ozel_input.split(",") if k.strip()]
-    else:
-        taranacak_liste = DEFAULT_BIST30
 
     col_f1, col_f2 = st.columns(2)
     with col_f1:
-        sadece_al = st.checkbox("Sadece AL Sinyalleri", value=False)
+        sadece_al = st.checkbox("Sadece AL Sinyalleri", value=True)
     with col_f2:
         hacim_patlamasi = st.checkbox("Hacim Artışı (>1.2x)", value=False)
 
+    min_hacim_m = st.slider("Minimum Günlük İşlem Hacmi (Milyon ₺):", min_value=5, max_value=250, value=30, step=5)
+
     if st.button("🚀 Taramayı Başlat", use_container_width=True):
+        live_prices = get_isyatirim_all_prices()
+        bist_bullish = get_bist100_bullish()
+
+        if liste_secimi == "Tüm BIST (550+ Hisse)":
+            taranacak_liste = get_all_bist_symbols(live_prices)
+        elif liste_secimi == "Özel Liste":
+            taranacak_liste = [k.strip().upper().replace(".IS", "") for k in ozel_input.split(",") if k.strip()]
+        else:
+            taranacak_liste = DEFAULT_BIST30
+
         if not taranacak_liste:
-            st.warning("Lütfen taranacak en az bir hisse kodu girin.")
+            st.warning("Taranacak hisse bulunamadı.")
             return
 
-        bist_bullish = get_bist100_bullish()
-        live_prices = get_isyatirim_all_prices()
-
         sonuclar = []
+        toplam = len(taranacak_liste)
         progress_bar = st.progress(0)
         status_text = st.empty()
+        status_text.caption(f"⚡ **{toplam}** hisse 10 paralel koldan taranıyor...")
 
-        toplam = len(taranacak_liste)
-        for i, hisse in enumerate(taranacak_liste):
-            status_text.caption(f"🔎 Taranıyor ({i+1}/{toplam}): **{hisse}**...")
-            res = scan_single_stock(hisse, live_prices.get(hisse), bist_bullish)
-            if res:
-                sonuclar.append(res)
-            progress_bar.progress((i + 1) / toplam)
+        tamamlanan = 0
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            futures = {
+                executor.submit(
+                    scan_single_stock,
+                    hisse,
+                    live_prices.get(hisse),
+                    bist_bullish,
+                    float(min_hacim_m * 1_000_000)
+                ): hisse for hisse in taranacak_liste
+            }
+            for future in as_completed(futures):
+                tamamlanan += 1
+                res = future.result()
+                if res:
+                    sonuclar.append(res)
+                if tamamlanan % 5 == 0 or tamamlanan == toplam:
+                    progress_bar.progress(tamamlanan / toplam)
+                    status_text.caption(f"🔎 Taranıyor: **{tamamlanan}/{toplam}** hisse tamamlandı...")
 
         progress_bar.empty()
         status_text.empty()
 
         if not sonuclar:
-            st.error("Tarama sonucunda veri alınamadı.")
+            st.warning("Belirlediğiniz hacim ve teknik kriterlere uyan hisse bulunamadı.")
             return
 
         df_res = pd.DataFrame(sonuclar).sort_values(by="Skor", ascending=False)
@@ -270,13 +309,12 @@ def render_mega_radar():
         if hacim_patlamasi:
             df_res = df_res[df_res["Hacim X"] >= 1.2]
 
-        st.success(f"✅ Tarama tamamlandı! Kriterlere uyan **{len(df_res)}** hisse bulundu.")
+        st.success(f"✅ **{toplam}** hisse tarandı! Kriterlere uyan **{len(df_res)}** hisse bulundu (İlk 40 gösteriliyor).")
 
         if not bist_bullish:
             st.warning("⚠️ BIST 100 endeksi 50 günlük ortalamasının altında olduğu için sistem korumacı modda tarama yaptı.")
 
-        # Mobil Kart Görünümü
-        for _, row in df_res.iterrows():
+        for _, row in df_res.head(40).iterrows():
             sinyal = row["Sinyal"]
             border_c = "#00E676" if "AL" in sinyal else ("#FF5252" if "SAT" in sinyal else "#FFB300")
             degisim_c = "#00E676" if row["Değişim %"] >= 0 else "#FF5252"
