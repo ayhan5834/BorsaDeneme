@@ -1,14 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-Borsa İstanbul (BIST) Mobil Karar Destek & Risk Yönetimi Sistemi (main-v4.py)
-- Tek Karar Merkezi (Single Source of Truth): Üst rozet, Risk kartı ve Strateji raporu %100 tutarlıdır.
-- 4 Aşamalı Kesin Güvenlik Kapısı:
-  1) Trend Gücü: ADX >= 20 (Yatay piyasada AL üretmez)
-  2) Endeks Koruması: BIST 100 >= MA50 (Düşen endekste AL üretmez)
-  3) Aşırı Alım Koruması: 40 <= RSI <= 68 (Tepeden alımı engeller)
-  4) Hacim & R/R Onayı: Hacim >= 1.10x ve Getiri/Risk (R/R) >= 1.50
-- Şeffaf Seviye Kartları: Stop-Loss, İlk Direnç (Kırılım Eşiği) ve Ana Hedef yan yana gösterilir.
-- CLV Para Akışı Formül Şeffaflığı ve 4 Panelli (Fiyat, Hacim, RSI, MACD) Teknik Grafik.
+Borsa İstanbul (BIST) Mobil Karar Destek & Risk Yönetimi Sistemi (main-v5.py)
+- Üst Menü (ANALİZ, PORTFÖY, RADAR, LOT HESAPLA) Streamlit üst barının altında tam görünür.
+- Arama kutusu "Analiz Et"e basınca otomatik temizlenir, alttaki hisse verileri ekranda kalır.
+- Uygulama kapatılıp açıldığında ekran temiz (boş) başlar, eski hisseyi zorla yüklemez.
 """
 
 import logging
@@ -43,9 +38,13 @@ st.set_page_config(
 
 st.markdown("""
     <style>
-    .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
+    .stApp, [data-testid="stAppViewContainer"] {
         background-color: #0E1117 !important;
         color: #F0F4F8 !important;
+    }
+    [data-testid="stHeader"] {
+        background-color: rgba(14, 17, 23, 0.85) !important;
+        height: 2.6rem !important;
     }
     label, p, h1, h2, h3, h4,
     [data-testid="stWidgetLabel"] p,
@@ -53,10 +52,24 @@ st.markdown("""
     button[data-baseweb="tab"] p {
         color: #F0F4F8 !important;
     }
+    /* Üst Sekme Çubuğu (ANALİZ, PORTFÖY, RADAR, LOT HESAPLA) Mobil Uyumlu */
+    [data-baseweb="tab-list"] {
+        gap: 4px !important;
+        background-color: #141820 !important;
+        padding: 4px !important;
+        border-radius: 10px !important;
+        border: 1px solid #262C3A !important;
+    }
     button[data-baseweb="tab"] {
-        background-color: #181C24 !important;
-        border-radius: 8px 8px 0 0 !important;
-        padding: 8px 10px !important;
+        background-color: transparent !important;
+        border-radius: 8px !important;
+        padding: 8px 6px !important;
+        flex: 1 !important;
+    }
+    button[data-baseweb="tab"] p {
+        font-size: 12px !important;
+        font-weight: 800 !important;
+        white-space: nowrap !important;
     }
     button[data-baseweb="tab"][aria-selected="true"] {
         border-bottom: 3px solid #00E676 !important;
@@ -115,8 +128,9 @@ st.markdown("""
         color: #F0F4F8 !important;
         border-radius: 10px !important;
     }
+    /* Üst menünün kesilmemesi için yeterli üst boşluk */
     .block-container {
-        padding-top: 0.8rem !important;
+        padding-top: 3.2rem !important;
         padding-bottom: 2.5rem !important;
         padding-left: 0.7rem !important;
         padding-right: 0.7rem !important;
@@ -273,7 +287,6 @@ def run_full_analysis(symbol: str) -> dict | None:
     macd_val = float(df["macd"].iloc[-1])
     macd_sig = float(df["macd_signal"].iloc[-1])
 
-    # Para Akışı & Alıcı/Satıcı Baskısı (10 Günlük CLV Hacim Ağırlığı)
     bar_range = np.maximum((high_s - low_s).values, 1e-6)
     clv = (((close_s - low_s) - (high_s - close_s)).values) / bar_range
     signed_vol = clv * vol_s.values
@@ -282,14 +295,12 @@ def run_full_analysis(symbol: str) -> dict | None:
     buy_pct = float(np.clip((flow_index + 1.0) / 2.0 * 100.0, 5.0, 95.0))
     sell_pct = 100.0 - buy_pct
 
-    # Hacim Normalizasyonu
     last_vol = float(vol_s.iloc[-1])
     avg_vol_20 = float(vol_s.rolling(20, min_periods=1).mean().iloc[-1])
     vol_ratio = last_vol / max(avg_vol_20, 1.0)
     avg_turnover = avg_vol_20 * close
     low_liquidity = avg_turnover < 25_000_000
 
-    # Şeffaf Destek, İlk Direnç, Stop-Loss ve Ana Hedef Seviyeleri
     raw_support_20 = float(low_s.tail(20).min())
     raw_resist_20 = float(high_s.tail(20).max())
     safe_atr = atr if atr > 0 else close * 0.025
@@ -304,7 +315,6 @@ def run_full_analysis(symbol: str) -> dict | None:
     take_profit = max(raw_resist_20, min_rr_target)
     rr = float(np.clip((take_profit - close) / max(close - stop_loss, 0.01), 0.1, 5.0))
 
-    # Tepe & Kâr Koruma Analizi
     high_60 = float(high_s.tail(60).max())
     dist_from_high = ((high_60 - close) / high_60) * 100 if high_60 > 0 else 0.0
     if rsi > 75 and dist_from_high < 2.5:
@@ -320,7 +330,6 @@ def run_full_analysis(symbol: str) -> dict | None:
         tepe_riski = int(np.clip((rsi - 55) * 1.5, 0, 35))
         tepe_durum = "🟢 Normal Bölge"
 
-    # Teknik Skorlama (0-100)
     bist = get_bist100_status()
     score = 50.0
     if close > ma50:
@@ -360,9 +369,6 @@ def run_full_analysis(symbol: str) -> dict | None:
     else:
         grade = "D"
 
-    # =========================================================================
-    # 4 AŞAMALI KESİN GÜVENLİK KAPISI (TEK KARAR MERKEZİ)
-    # =========================================================================
     engel_sebepleri = []
     if low_liquidity:
         engel_sebepleri.append("Düşük Likidite (Sığ Tahta)")
@@ -454,7 +460,7 @@ def run_full_analysis(symbol: str) -> dict | None:
     }
 
 # =============================================================================
-# 4. 4 PANELLİ MODERN GRAFİK (SON BAR ETİKETLİ & DİRENÇ ÇİZGİLİ)
+# 4. 4 PANELLİ MODERN GRAFİK
 # =============================================================================
 def plot_mobile_chart(df: pd.DataFrame, stop_val: float, resist_val: float, target_val: float, last_date: str, last_close: float):
     fig = make_subplots(
@@ -510,9 +516,11 @@ def main():
     if is_market_open():
         st_autorefresh(interval=30000, key="live_bist_refresh")
 
+    # Uygulama ilk açıldığında temiz/boş başlar; önceki aramayı hafızada tutmaz
     if "aktif_hisse" not in st.session_state:
-        st.session_state.aktif_hisse = "MIATK"
+        st.session_state.aktif_hisse = ""
 
+    # Üst Menü Çubuğu (Artık üstten kesilmeden net görünür)
     sekme1, sekme2, sekme3, sekme4 = st.tabs([
         "🔍 ANALİZ",
         "💼 PORTFÖY",
@@ -523,134 +531,139 @@ def main():
     with sekme1:
         st.markdown("### 📈 BIST Mobil Karar Terminali")
 
-        with st.form(key="mobil_arama_formu"):
+        # clear_on_submit=True sayesinde Analiz Et'e basınca arama kutusu otomatik silinir
+        with st.form(key="mobil_arama_formu", clear_on_submit=True):
             hisse_girdi = st.text_input(
                 "Hisse Kodu Girin:",
-                value=st.session_state.aktif_hisse,
+                value="",
                 placeholder="Örn: THYAO, ASELS, MIATK"
             )
             analiz_btn = st.form_submit_button("🔍 Analiz Et / Güncelle")
 
-        if analiz_btn and hisse_girdi:
+        if analiz_btn and hisse_girdi.strip():
             st.session_state.aktif_hisse = hisse_girdi.strip().upper().replace(".IS", "")
 
         sembol = st.session_state.aktif_hisse
-        with st.spinner(f"{sembol} canlı verileri analiz ediliyor..."):
-            res = run_full_analysis(sembol)
 
-        if not res:
-            st.error(f"❌ {sembol} için veri alınamadı. Lütfen hisse kodunu kontrol edin.")
+        # Uygulama ilk açıldığında hiçbir hisse aranmadıysa temiz karşılama göster
+        if not sembol:
+            st.info("👆 Analiz etmek istediğiniz BIST hisse kodunu yukarıdaki kutuya yazıp **Analiz Et / Güncelle** butonuna dokunun.")
         else:
-            deg_renk = "#00E676" if res["change_pct"] >= 0 else "#FF5252"
-            isaret = "+" if res["change_pct"] >= 0 else ""
+            with st.spinner(f"{sembol} canlı verileri analiz ediliyor..."):
+                res = run_full_analysis(sembol)
 
-            st.markdown(f"""
-            <div style="background:#181C24; padding:12px 14px; border-radius:12px; border:1px solid #262C3A; display:flex; justify-content:space-between; align-items:center; margin-top:6px;">
-                <div>
-                    <div style="font-size:22px; font-weight:900; color:#FFF;">{res['symbol']}</div>
-                    <div style="font-size:11px; color:#80CBC4;">📡 {res['kaynak']} ({res['last_bar_date']})</div>
-                </div>
-                <div style="text-align:right;">
-                    <div style="font-size:22px; font-weight:900; color:#FFF;">{res['close']:.2f} ₺</div>
-                    <div style="font-size:13px; font-weight:700; color:{deg_renk};">{isaret}{res['change_pct']:.2f}%</div>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
+            if not res:
+                st.error(f"❌ **{sembol}** için veri alınamadı. Lütfen hisse kodunu kontrol edin.")
+            else:
+                deg_renk = "#00E676" if res["change_pct"] >= 0 else "#FF5252"
+                isaret = "+" if res["change_pct"] >= 0 else ""
 
-            st.caption(f"🌐 Piyasa Filtresi: {res['bist_msg']}")
+                st.markdown(f"""
+                <div style="background:#181C24; padding:12px 14px; border-radius:12px; border:1px solid #262C3A; display:flex; justify-content:space-between; align-items:center; margin-top:6px;">
+                    <div>
+                        <div style="font-size:22px; font-weight:900; color:#FFF;">{res['symbol']}</div>
+                        <div style="font-size:11px; color:#80CBC4;">📡 {res['kaynak']} ({res['last_bar_date']})</div>
+                    </div>
+                    <div style="text-align:right;">
+                        <div style="font-size:22px; font-weight:900; color:#FFF;">{res['close']:.2f} ₺</div>
+                        <div style="font-size:13px; font-weight:700; color:{deg_renk};">{isaret}{res['change_pct']:.2f}%</div>
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
 
-            st.markdown(f"""
-            <div style="background:{res['sig_color']}; padding:12px; border-radius:10px; text-align:center; font-weight:900; font-size:16px; color:#FFF; margin:6px 0;">
-                🚦 {res['signal']}
-            </div>
-            """, unsafe_allow_html=True)
+                st.caption(f"🌐 Piyasa Filtresi: {res['bist_msg']}")
 
-            # 3x3 Şeffaf KPI Izgarası (Stop-Loss, İlk Direnç ve Ana Hedef yan yana)
-            st.markdown(f"""
-            <div class="kpi-grid">
-                <div class="kpi-card">
-                    <div class="kpi-label">📉 RSI (14)</div>
-                    <div class="kpi-value">{res['rsi']:.1f}</div>
+                st.markdown(f"""
+                <div style="background:{res['sig_color']}; padding:12px; border-radius:10px; text-align:center; font-weight:900; font-size:16px; color:#FFF; margin:6px 0;">
+                    🚦 {res['signal']}
                 </div>
-                <div class="kpi-card">
-                    <div class="kpi-label">📊 ADX</div>
-                    <div class="kpi-value">{res['adx']:.1f}</div>
-                </div>
-                <div class="kpi-card">
-                    <div class="kpi-label">🏷️ Karne</div>
-                    <div class="kpi-value">{res['grade']} ({res['score']})</div>
-                </div>
-                <div class="kpi-card">
-                    <div class="kpi-label">🌊 CLV Akış</div>
-                    <div class="kpi-value">%{res['buy_pct']:.1f}</div>
-                </div>
-                <div class="kpi-card">
-                    <div class="kpi-label">⚖️ R/R Oranı</div>
-                    <div class="kpi-value">{res['rr']:.2f}</div>
-                </div>
-                <div class="kpi-card">
-                    <div class="kpi-label">🚨 Tepe Riski</div>
-                    <div class="kpi-value">%{res['tepe_riski']}</div>
-                </div>
-                <div class="kpi-card" style="border-color:#FF5252;">
-                    <div class="kpi-label">🛑 Stop-Loss</div>
-                    <div class="kpi-value" style="color:#FF8A80 !important;">{res['stop_loss']:.2f} ₺</div>
-                </div>
-                <div class="kpi-card" style="border-color:#4FC3F7;">
-                    <div class="kpi-label">🧱 İlk Direnç</div>
-                    <div class="kpi-value" style="color:#81D4FA !important;">{res['raw_resist_20']:.2f} ₺</div>
-                </div>
-                <div class="kpi-card" style="border-color:#00E676;">
-                    <div class="kpi-label">🎯 Ana Hedef</div>
-                    <div class="kpi-value" style="color:#B9F6CA !important;">{res['take_profit']:.2f} ₺</div>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
+                """, unsafe_allow_html=True)
 
-            tepe_badge_bg = "#C62828" if res["tepe_riski"] >= 70 else ("#EF6C00" if res["tepe_riski"] >= 45 else "#00A859")
-            aksiyon_color = "#00E676" if "AL (" in res["aksiyon"] else ("#FF8A80" if "SAT" in res["aksiyon"] or "UZAK" in res["aksiyon"] else "#FFD54F")
-            st.markdown(f"""
-            <div style="background:#141C24; border:1px solid #26323F; border-radius:12px; padding:12px 14px; margin-bottom:10px;">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                    <span style="font-size:13px; font-weight:800; color:#80CBC4;">🎯 RİSK & TEPE ANALİZİ</span>
-                    <span style="background:{tepe_badge_bg}; color:#FFF; font-size:11px; font-weight:800; padding:3px 9px; border-radius:6px;">TEPE: %{res['tepe_riski']}</span>
+                st.markdown(f"""
+                <div class="kpi-grid">
+                    <div class="kpi-card">
+                        <div class="kpi-label">📉 RSI (14)</div>
+                        <div class="kpi-value">{res['rsi']:.1f}</div>
+                    </div>
+                    <div class="kpi-card">
+                        <div class="kpi-label">📊 ADX</div>
+                        <div class="kpi-value">{res['adx']:.1f}</div>
+                    </div>
+                    <div class="kpi-card">
+                        <div class="kpi-label">🏷️ Karne</div>
+                        <div class="kpi-value">{res['grade']} ({res['score']})</div>
+                    </div>
+                    <div class="kpi-card">
+                        <div class="kpi-label">🌊 CLV Akış</div>
+                        <div class="kpi-value">%{res['buy_pct']:.1f}</div>
+                    </div>
+                    <div class="kpi-card">
+                        <div class="kpi-label">⚖️ R/R Oranı</div>
+                        <div class="kpi-value">{res['rr']:.2f}</div>
+                    </div>
+                    <div class="kpi-card">
+                        <div class="kpi-label">🚨 Tepe Riski</div>
+                        <div class="kpi-value">%{res['tepe_riski']}</div>
+                    </div>
+                    <div class="kpi-card" style="border-color:#FF5252;">
+                        <div class="kpi-label">🛑 Stop-Loss</div>
+                        <div class="kpi-value" style="color:#FF8A80 !important;">{res['stop_loss']:.2f} ₺</div>
+                    </div>
+                    <div class="kpi-card" style="border-color:#4FC3F7;">
+                        <div class="kpi-label">🧱 İlk Direnç</div>
+                        <div class="kpi-value" style="color:#81D4FA !important;">{res['raw_resist_20']:.2f} ₺</div>
+                    </div>
+                    <div class="kpi-card" style="border-color:#00E676;">
+                        <div class="kpi-label">🎯 Ana Hedef</div>
+                        <div class="kpi-value" style="color:#B9F6CA !important;">{res['take_profit']:.2f} ₺</div>
+                    </div>
                 </div>
-                <div style="font-size:12.5px; color:#E0E6ED; line-height:1.65;">
-                    <div>• <b>Durum:</b> {res['tepe_durum']}</div>
-                    <div>• <b>Kâr Koruma:</b> {res['kar_koruma']}</div>
-                    <div>• <b>Aksiyon:</b> <span style="color:{aksiyon_color}; font-weight:800;">{res['aksiyon']}</span></div>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
+                """, unsafe_allow_html=True)
 
-            toplam_lot_m = res["last_vol"] / 1_000_000
-            ort_hacim_m = res["avg_turnover"] / 1_000_000
-            st.markdown(f"""
-            <div style="background:#181C24; border:1px solid #262C3A; border-radius:12px; padding:12px; margin-bottom:10px;">
-                <div style="font-size:12px; color:#9AA5B4; margin-bottom:4px;">📊 Hacim & İştah Analizi (Ort. Hacim: {ort_hacim_m:.1f}M ₺)</div>
-                <div style="font-size:13px; font-weight:800; color:#FFF; margin-bottom:8px;">{res['hacim_yorum']}</div>
-                <div style="display:flex; justify-content:space-between; font-size:12px; color:#CFD8DC; margin-bottom:4px;">
-                    <span>Toplam Lot: <b>{toplam_lot_m:.2f}M</b></span>
-                    <span>Ort. Göre: <b>{res['vol_ratio']:.2f}x</b></span>
+                tepe_badge_bg = "#C62828" if res["tepe_riski"] >= 70 else ("#EF6C00" if res["tepe_riski"] >= 45 else "#00A859")
+                aksiyon_color = "#00E676" if "AL (" in res["aksiyon"] else ("#FF8A80" if "SAT" in res["aksiyon"] or "UZAK" in res["aksiyon"] else "#FFD54F")
+                st.markdown(f"""
+                <div style="background:#141C24; border:1px solid #26323F; border-radius:12px; padding:12px 14px; margin-bottom:10px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                        <span style="font-size:13px; font-weight:800; color:#80CBC4;">🎯 RİSK & TEPE ANALİZİ</span>
+                        <span style="background:{tepe_badge_bg}; color:#FFF; font-size:11px; font-weight:800; padding:3px 9px; border-radius:6px;">TEPE: %{res['tepe_riski']}</span>
+                    </div>
+                    <div style="font-size:12.5px; color:#E0E6ED; line-height:1.65;">
+                        <div>• <b>Durum:</b> {res['tepe_durum']}</div>
+                        <div>• <b>Kâr Koruma:</b> {res['kar_koruma']}</div>
+                        <div>• <b>Aksiyon:</b> <span style="color:{aksiyon_color}; font-weight:800;">{res['aksiyon']}</span></div>
+                    </div>
                 </div>
-                <div style="display:flex; justify-content:space-between; font-size:12px; font-weight:700; margin-bottom:4px;">
-                    <span style="color:#00E676;">🟢 Alıcı: %{res['buy_pct']:.1f}</span>
-                    <span style="color:#FF5252;">🔴 Satıcı: %{res['sell_pct']:.1f}</span>
-                </div>
-                <div style="width:100%; height:8px; background:#FF5252; border-radius:4px; overflow:hidden; margin-bottom:6px;">
-                    <div style="width:{res['buy_pct']:.1f}%; height:100%; background:#00E676;"></div>
-                </div>
-                <div style="font-size:10.5px; color:#78909C;">
-                    ℹ️ Alıcı/Satıcı oranı, son 10 günlük CLV (Kapanış Konum Değeri) hacim ağırlığından hesaplanan tahmini baskıdır.
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
+                """, unsafe_allow_html=True)
 
-            st.markdown("#### 🧭 Strateji & Risk Raporu")
-            st.info(res["rapor"])
+                toplam_lot_m = res["last_vol"] / 1_000_000
+                ort_hacim_m = res["avg_turnover"] / 1_000_000
+                st.markdown(f"""
+                <div style="background:#181C24; border:1px solid #262C3A; border-radius:12px; padding:12px; margin-bottom:10px;">
+                    <div style="font-size:12px; color:#9AA5B4; margin-bottom:4px;">📊 Hacim & İştah Analizi (Ort. Hacim: {ort_hacim_m:.1f}M ₺)</div>
+                    <div style="font-size:13px; font-weight:800; color:#FFF; margin-bottom:8px;">{res['hacim_yorum']}</div>
+                    <div style="display:flex; justify-content:space-between; font-size:12px; color:#CFD8DC; margin-bottom:4px;">
+                        <span>Toplam Lot: <b>{toplam_lot_m:.2f}M</b></span>
+                        <span>Ort. Göre: <b>{res['vol_ratio']:.2f}x</b></span>
+                    </div>
+                    <div style="display:flex; justify-content:space-between; font-size:12px; font-weight:700; margin-bottom:4px;">
+                        <span style="color:#00E676;">🟢 Alıcı: %{res['buy_pct']:.1f}</span>
+                        <span style="color:#FF5252;">🔴 Satıcı: %{res['sell_pct']:.1f}</span>
+                    </div>
+                    <div style="width:100%; height:8px; background:#FF5252; border-radius:4px; overflow:hidden; margin-bottom:6px;">
+                        <div style="width:{res['buy_pct']:.1f}%; height:100%; background:#00E676;"></div>
+                    </div>
+                    <div style="font-size:10.5px; color:#78909C;">
+                        ℹ️ Alıcı/Satıcı oranı, son 10 günlük CLV (Kapanış Konum Değeri) hacim ağırlığından hesaplanan tahmini baskıdır.
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
 
-            st.markdown("#### 📈 Teknik Grafik (Son 75 Gün)")
-            plot_mobile_chart(res["df"], res["stop_loss"], res["raw_resist_20"], res["take_profit"], res["last_bar_date"], res["close"])
+                st.markdown("#### 🧭 Strateji & Risk Raporu")
+                st.info(res["rapor"])
+
+                st.markdown("#### 📈 Teknik Grafik (Son 75 Gün)")
+                plot_mobile_chart(res["df"], res["stop_loss"], res["raw_resist_20"], res["take_profit"], res["last_bar_date"], res["close"])
 
     with sekme2:
         render_portfoy_sekmesi()
