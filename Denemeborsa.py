@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-Anlık Veri & Mobil Uyumlu BIST Hisse Analiz Motoru (Denemeborsa-v3.py)
+Anlık Veri & Mobil Uyumlu BIST Hisse Analiz Motoru (Denemeborsa-v4.py)
 - Önbelleksiz anlık fiyat motoru: Seans içi İş Yatırım / 1dk canlı bar, seans dışı kesinleşmiş günlük kapanış
 - Seans içi 30 saniyede bir otomatik canlı yenileme
 - iPhone / Android Safari uyumlu (16px auto-zoom korumalı input, 3'lü kompakt KPI kartları, sabit grafik)
-- BIST 100 (XU100) piyasa koruması, hacim normalizasyonu ve ATR dinamik Stop-Loss
+- BIST 100 (XU100) piyasa koruması, hacim normalizasyonu, Gerçek Toplam Lot & Alıcı/Satıcı Baskı Barı ve ATR dinamik Stop-Loss
 """
 
 # =============================================================================
@@ -201,12 +201,10 @@ def get_live_price(symbol: str) -> tuple[float | None, str]:
     """
     yf_symbol = symbol if symbol.endswith(".IS") else f"{symbol}.IS"
 
-    # 1. Önce İş Yatırım tablosundan güncel fiyatı dene (Seans içi anlık ve seans sonu net kapanış)
     live_is = get_isyatirim_price(symbol)
     if live_is and live_is > 0:
         return live_is, "Anlık (İş Yatırım)"
 
-    # 2. Piyasa KAPALIYSA: Hatalı fast_info yerine kesinleşmiş günlük kapanışı (1d) al
     if not is_market_open(strict=False):
         try:
             df_daily = yf.download(yf_symbol, period="5d", interval="1d", auto_adjust=True, progress=False)
@@ -219,7 +217,6 @@ def get_live_price(symbol: str) -> tuple[float | None, str]:
         except Exception:
             pass
 
-    # 3. Piyasa AÇIKSA ve İş Yatırım yanıt vermediyse 1 dakikalık en güncel barı al
     try:
         df_intraday = yf.download(yf_symbol, period="1d", interval="1m", auto_adjust=True, progress=False)
         if df_intraday is not None and not df_intraday.empty:
@@ -276,6 +273,8 @@ def _calculate_order_flow(df: pd.DataFrame) -> dict:
     low_vals = pd.to_numeric(df["low"], errors="coerce").ffill().bfill().values
     volume_vals = pd.to_numeric(df["volume"], errors="coerce").ffill().bfill().values.astype(float)
 
+    raw_today_volume = float(volume_vals[-1]) if len(volume_vals) > 0 else 0.0
+
     progress = get_intraday_progress()
     if len(volume_vals) > 0 and progress < 1.0:
         expected_share = 0.30 * np.sin(np.pi * progress) + 0.70 * progress
@@ -307,12 +306,13 @@ def _calculate_order_flow(df: pd.DataFrame) -> dict:
 
     flow_signal = float(0.6 * flow_index + 0.4 * flow_smooth_norm)
 
-    todays_total_volume = float(volume_vals[-1]) if len(volume_vals) > 0 else 0.0
-    buy_volume = todays_total_volume * buy_pressure
-    sell_volume = todays_total_volume * sell_pressure
+    normalized_today_volume = float(volume_vals[-1]) if len(volume_vals) > 0 else 0.0
+    buy_volume = raw_today_volume * buy_pressure
+    sell_volume = raw_today_volume * sell_pressure
 
     avg_volume_20 = float(pd.Series(volume_vals).rolling(20, min_periods=1).mean().iloc[-1])
     avg_turnover_tl = avg_volume_20 * float(close_vals[-1])
+    vol_ratio = normalized_today_volume / max(avg_volume_20, 1.0)
 
     price_diff = np.diff(close_vals) if len(close_vals) > 1 else np.array([0.0])
     last_price_change = float(price_diff[-1])
@@ -323,17 +323,20 @@ def _calculate_order_flow(df: pd.DataFrame) -> dict:
     if avg_turnover_tl < 25_000_000:
         kalicilik_durumu = "⚠️ DÜŞÜK LİKİDİTE (SIĞ)"
         suni_kod = 1
-    elif last_price_change > 0 and todays_total_volume < avg_volume_20 * 0.65 and buy_pressure < 0.52:
-        kalicilik_durumu = "⚠️ HACİMSİZ YÜKSELİŞ"
+    elif last_price_change > 0 and normalized_today_volume < avg_volume_20 * 0.65 and buy_pressure < 0.52:
+        kalicilik_durumu = "⚠️ HACİMSİZ YÜKSELİŞ (BOĞA TUZAĞI RİSKİ)"
         suni_kod = 1
-    elif last_price_change < 0 and todays_total_volume < avg_volume_20 * 0.65 and sell_pressure < 0.52:
+    elif last_price_change < 0 and normalized_today_volume < avg_volume_20 * 0.65 and sell_pressure < 0.52:
         kalicilik_durumu = "⚠️ HACİMSİZ DÜŞÜŞ"
         suni_kod = -1
-    elif last_price_change > 0 and todays_total_volume > avg_volume_20 * 1.25 and buy_pressure > 0.55:
+    elif last_price_change > 0 and normalized_today_volume > avg_volume_20 * 1.25 and buy_pressure > 0.55:
         kalicilik_durumu = "🚀 HACİM ONAYLI YÜKSELİŞ"
         suni_kod = 2
 
     return {
+        "raw_today_volume": raw_today_volume,
+        "avg_volume_20": avg_volume_20,
+        "vol_ratio": vol_ratio,
         "buy_volume": buy_volume,
         "sell_volume": sell_volume,
         "buy_pressure": buy_pressure,
@@ -620,7 +623,6 @@ def analyze(df: pd.DataFrame, model: dict | None, features: list, symbol: str = 
 
     df = _clean_yfinance_df(df)
 
-    # Önbelleksiz anlık / kesin kapanış fiyatını çek ve son bara uygula
     live_price, price_source = get_live_price(symbol)
     if live_price and live_price > 0:
         close = float(live_price)
@@ -631,7 +633,6 @@ def analyze(df: pd.DataFrame, model: dict | None, features: list, symbol: str = 
     else:
         close = float(df["close"].iloc[-1])
 
-    # İndikatörleri güncel son fiyata göre yeniden hesapla
     df = add_indicators(df)
 
     rsi = float(df["rsi"].iloc[-1])
@@ -706,6 +707,9 @@ def analyze(df: pd.DataFrame, model: dict | None, features: list, symbol: str = 
         "atr": atr,
         "flow": flow_index,
         "flow_index": flow_index,
+        "raw_today_volume": flow["raw_today_volume"],
+        "avg_volume_20": flow["avg_volume_20"],
+        "vol_ratio": flow["vol_ratio"],
         "buy_volume": flow["buy_volume"],
         "sell_volume": flow["sell_volume"],
         "buy_pressure": flow["buy_pressure"],
@@ -795,6 +799,13 @@ def safe_float(val, default=0.0):
         return float(val) if val is not None else default
     except (ValueError, TypeError):
         return default
+
+def format_lot(val: float) -> str:
+    if val >= 1e6:
+        return f"{val/1e6:.2f}M Lot"
+    elif val >= 1e3:
+        return f"{val/1e3:.1f}K Lot"
+    return f"{val:.0f} Lot"
 
 # =============================================================================
 # 10. MOBİL UYUMLU STREAMLIT ARAYÜZÜ (iOS / ANDROID SAFARI OPTİMİZE)
@@ -897,7 +908,6 @@ if IS_STREAMLIT:
         if "aktif_hisse" not in st.session_state:
             st.session_state.aktif_hisse = ""
 
-        # Seans açıkken 30 saniyede bir anlık fiyat ve sinyal yenilemesi
         if st.session_state.aktif_hisse and is_market_open(strict=True):
             st_autorefresh(interval=30000, key="refresh_mobil_live")
 
@@ -1013,14 +1023,42 @@ if IS_STREAMLIT:
                     </div>
                     """, unsafe_allow_html=True)
 
-                    # Hacim & Likidite Kartı
+                    # Gerçek Toplam Hacim & Tahmini Alıcı/Satıcı Baskısı Paneli
+                    raw_vol = safe_float(result.get("raw_today_volume"))
+                    avg_vol = safe_float(result.get("avg_volume_20"))
+                    vol_ratio = safe_float(result.get("vol_ratio"), 1.0)
+                    buy_pct = safe_float(result.get("buy_pressure"), 0.5) * 100
+                    sell_pct = safe_float(result.get("sell_pressure"), 0.5) * 100
+                    buy_lot_est = format_lot(safe_float(result.get("buy_volume")))
+                    sell_lot_est = format_lot(safe_float(result.get("sell_volume")))
+                    total_lot_str = format_lot(raw_vol)
+                    avg_lot_str = format_lot(avg_vol)
+
                     suni_kod = result.get("suni_kod", 0)
                     status_color = "#00E676" if suni_kod == 2 else ("#FFB300" if suni_kod in [1, -1] else "#90A4AE")
+
                     st.markdown(f"""
-                    <div style="background-color: #181C24; padding: 11px 12px; border-radius: 10px; border-left: 4px solid {status_color}; margin-bottom: 10px;">
-                        <div style="font-size: 11px; color: #9AA5B4; font-weight: bold;">HACİM & LİKİDİTE (Ort: {result.get('avg_turnover_tl', 0)/1e6:.1f}M ₺)</div>
-                        <div style="font-size: 15px; font-weight: 700; color: white; margin-top: 2px;">
+                    <div style="background-color: #181C24; padding: 12px; border-radius: 10px; border-left: 4px solid {status_color}; margin-bottom: 10px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center;">
+                            <span style="font-size: 11px; color: #9AA5B4; font-weight: bold;">📊 HACİM & İŞTAH ANALİZİ</span>
+                            <span style="font-size: 11px; color: #80CBC4; font-weight: 700;">Ort. Göre: {vol_ratio:.2f}x</span>
+                        </div>
+                        <div style="font-size: 14px; font-weight: 800; color: white; margin-top: 3px; margin-bottom: 8px;">
                             {result.get('kalicilik_durumu')}
+                        </div>
+                        <div style="display:flex; justify-content:space-between; font-size: 12px; color: #CFD8DC; margin-bottom: 6px;">
+                            <span><b>Gerçek Toplam:</b> {total_lot_str}</span>
+                            <span><b>20G Ort:</b> {avg_lot_str}</span>
+                        </div>
+                        <div style="display:flex; justify-content:space-between; font-size: 11px; font-weight: 700; margin-bottom: 4px;">
+                            <span style="color:#00E676;">🟢 Alıcı Baskısı: %{buy_pct:.1f} (~{buy_lot_est})</span>
+                            <span style="color:#FF5252;">🔴 Satıcı: %{sell_pct:.1f} (~{sell_lot_est})</span>
+                        </div>
+                        <div style="width: 100%; height: 8px; background-color: #FF5252; border-radius: 4px; overflow: hidden;">
+                            <div style="width: {buy_pct:.1f}%; height: 100%; background-color: #00E676;"></div>
+                        </div>
+                        <div style="font-size: 10px; color: #78909C; margin-top: 4px;">
+                            *Toplam hacim kesin BIST verisidir; alıcı/satıcı dağılımı gün içi fiyat konumuna göre tahmini hesaplanır.
                         </div>
                     </div>
                     """, unsafe_allow_html=True)
@@ -1062,3 +1100,4 @@ if IS_STREAMLIT:
 
                     if st.checkbox("Geliştirici Detayları (Debug)"):
                         st.json(result)
+
