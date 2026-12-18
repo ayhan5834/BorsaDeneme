@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """
 Borsa İstanbul (BIST) Mobil Karar Destek & Risk Yönetimi Sistemi (main-v5.py)
-- Önbelleksiz / zorla tazeleme destekli anlık & son kapanış referansı
-- karar_motoru.py ile fail-closed BIST 100, gerçek R/R ve shift(1) hacim analizi
+- Tek dosya: ücretsiz veri akışı (İş Yatırım -> Yahoo 1m -> Yahoo 1d) doğrudan main içinde
+- Önbellek sıfırlama (cache_bust + st.cache_data.clear())
+- Pazartesi gün içi saat/gecikme etiketi ve kapanış teyidi kilidi
 """
 
 import logging
@@ -203,32 +204,38 @@ def get_isyatirim_snapshot(symbol: str) -> tuple[float | None, float | None]:
 def get_live_price(symbol: str, bust: int = 0) -> tuple[float | None, float | None, str, bool]:
     _ = bust
     yf_sym = symbol if symbol.endswith(".IS") else f"{symbol}.IS"
+    now_tr_str = get_tr_now().strftime("%H:%M:%S")
     market_open = is_market_open()
 
+    # 1. Ücretsiz öncelik: İş Yatırım tablosu
     is_price, is_pct = get_isyatirim_snapshot(symbol)
     if is_price and is_price > 0:
         if market_open:
-            return is_price, is_pct, "Anlık (İş Yatırım)", True
-        return is_price, is_pct, "Son Kapanış Referansı (İş Yatırım)", False
+            return is_price, is_pct, f"İş Yatırım • {now_tr_str} (Gecikmeli Olabilir)", True
+        return is_price, is_pct, f"İş Yatırım Son Kapanış • {now_tr_str}", False
 
+    # 2. Seans içi ücretsiz yedek: Yahoo 1dk
     if market_open:
         try:
             raw_m = yf.download(yf_sym, period="1d", interval="1m", auto_adjust=True, progress=False)
             df_m = normalize_ohlcv(raw_m)
             if df_m is not None and not df_m.empty:
-                return float(df_m["Close"].iloc[-1]), None, "Canlı 1dk (Yahoo)", True
+                ts_m = df_m.index[-1].strftime("%H:%M") if hasattr(df_m.index[-1], "strftime") else now_tr_str
+                return float(df_m["Close"].iloc[-1]), None, f"Yahoo 1dk • {ts_m} (Gecikmeli)", True
         except Exception:
             pass
 
+    # 3. Günlük son kapanış yedeği
     try:
         raw_d = yf.download(yf_sym, period="5d", interval="1d", auto_adjust=True, progress=False)
         df_d = normalize_ohlcv(raw_d)
         if df_d is not None and not df_d.empty:
-            return float(df_d["Close"].iloc[-1]), None, "Kapanış (Yahoo)", False
+            d_str = df_d.index[-1].strftime("%d.%m.%Y")
+            return float(df_d["Close"].iloc[-1]), None, f"Yahoo Kapanış • {d_str}", False
     except Exception:
         pass
 
-    return None, None, "Günlük Bar", False
+    return None, None, f"Günlük Bar • {now_tr_str}", False
 
 
 @st.cache_data(ttl=15, show_spinner=False)
@@ -425,6 +432,8 @@ def run_full_analysis(symbol: str, bust: int = 0) -> dict | None:
         f"Stop-Loss **{stop_loss:.2f} ₺** (20G dip: {raw_support_20:.2f} ₺), direnç **{raw_resist_20:.2f} ₺**, "
         f"gerçek R/R **{rr:.2f}**, hedef **{take_profit:.2f} ₺**."
     )
+    if is_intraday:
+        rapor += f" ⏳ Seans içi mod: indikatörler son kapanmış bar ({last_bar_date}) üzerinden hesaplanır."
     if stale_bar_warning:
         rapor += f" ⚠️ Grafik barı ({bar_close:.2f} ₺, {last_bar_date}) güncel referans fiyatla ({active_close:.2f} ₺) tam eşleşmiyor."
     if rr < 1.50:
@@ -559,7 +568,7 @@ def main():
                 <div style="background:#181C24; padding:12px 14px; border-radius:12px; border:1px solid #262C3A; display:flex; justify-content:space-between; align-items:center; margin-top:6px;">
                     <div>
                         <div style="font-size:22px; font-weight:900; color:#FFF;">{res['symbol']}</div>
-                        <div style="font-size:11px; color:#80CBC4;">📡 {res['kaynak']} ({res['last_bar_date']})</div>
+                        <div style="font-size:11px; color:#80CBC4;">📡 {res['kaynak']} (Bar: {res['last_bar_date']})</div>
                     </div>
                     <div style="text-align:right;">
                         <div style="font-size:22px; font-weight:900; color:#FFF;">{res['close']:.2f} ₺</div>
