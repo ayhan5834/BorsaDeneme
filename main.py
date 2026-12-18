@@ -136,6 +136,13 @@ st.markdown("""
         padding-right: 0.7rem !important;
         max-width: 100% !important;
     }
+        [role="alert"], div.stAlert > div {
+        background-color: #182232 !important;
+        color: #F0F4F8 !important;
+        border: 1px solid #2B3B54 !important;
+        border-radius: 10px !important;
+    }
+
     </style>
 """, unsafe_allow_html=True)
 
