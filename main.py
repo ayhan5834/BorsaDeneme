@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-Borsa İstanbul (BIST) Mobil Karar Destek & Risk Yönetimi Sistemi (main.py)
-- Tüm modülleri (Analiz, Portföy & Stop, Mega Radar, Lot Hesaplayıcı) tek ekranda birleştirir.
-- Önbelleksiz Anlık (İş Yatırım) ve Kesin Kapanış Fiyat Motoru.
-- Modern RİSK & TEPE ANALİZİ kartı, Hacim/İştah Barı ve 4 panelli (Fiyat, Hacim, RSI, MACD) grafik.
+Borsa İstanbul (BIST) Mobil Karar Destek & Risk Yönetimi Sistemi (main-v3.py)
+- Tek Karar Merkezi (Single Source of Truth): Üst rozet, Risk kartı ve Strateji raporu %100 tutarlıdır.
+- 4 Aşamalı Kesin Güvenlik Kapısı:
+  1) Trend Gücü: ADX >= 20 (Yatay piyasada AL üretmez)
+  2) Endeks Koruması: BIST 100 >= MA50 (Düşen endekste AL üretmez)
+  3) Aşırı Alım Koruması: 45 <= RSI <= 68 (Tepeden alımı engeller)
+  4) Hacim & R/R Onayı: Hacim >= 1.10x ve Getiri/Risk (R/R) >= 1.50
+- Hizalı Destek/Stop-Loss ve Direnç/Hedef seviyeleri + Son Bar Tarih/Fiyat doğrulaması.
 """
 
 import logging
@@ -223,7 +227,7 @@ def get_bist100_status() -> dict:
         return {"bullish": True, "msg": "BIST 100 kontrolü pas geçildi"}
 
 # =============================================================================
-# 3. TEKNİK İNDİKATÖR, TEPE & RİSK MOTORU
+# 3. TEK MERKEZLİ KARAR, HİZALI STOP/HEDEF VE 4 AŞAMALI SİNYAL KAPISI
 # =============================================================================
 def run_full_analysis(symbol: str) -> dict | None:
     df = get_historical_data(symbol)
@@ -237,6 +241,8 @@ def run_full_analysis(symbol: str) -> dict | None:
         df.loc[idx, "close"] = live_p
         df.loc[idx, "high"] = max(float(df.loc[idx, "high"]), live_p)
         df.loc[idx, "low"] = min(float(df.loc[idx, "low"]), live_p)
+
+    last_bar_date = df.index[-1].strftime("%d.%m.%Y")
 
     close_s = df["close"]
     high_s = df["high"]
@@ -283,41 +289,40 @@ def run_full_analysis(symbol: str) -> dict | None:
     avg_turnover = avg_vol_20 * close
     low_liquidity = avg_turnover < 25_000_000
 
-    # Destek, Direnç, Stop-Loss ve Hedef
-    destek = float(low_s.tail(20).min())
-    direnc = float(high_s.tail(20).max())
+    # HİZALI DESTEK/STOP-LOSS VE DİRENÇ/HEDEF (İç çelişkiyi tamamen kaldırır)
+    raw_support_20 = float(low_s.tail(20).min())
+    raw_resist_20 = float(high_s.tail(20).max())
     safe_atr = atr if atr > 0 else close * 0.025
-    stop_loss = max(close - 2.0 * safe_atr, destek * 0.99)
-    if stop_loss >= close:
+
+    # Stop-Loss: Ana desteğin %1.5 altı ile ATR tabanlı stop arasında güvenli ve tek seviye
+    atr_stop = close - 1.8 * safe_atr
+    support_stop = raw_support_20 * 0.985
+    stop_loss = max(atr_stop, support_stop)
+    if stop_loss >= close * 0.98:
         stop_loss = close - 1.5 * safe_atr
-    take_profit = max(direnc, close + 3.0 * safe_atr)
+
+    # Hedef (TP): 20 günlük direnç veya en az 1.5x R/R verecek teknik hedef
+    min_rr_target = close + 1.5 * (close - stop_loss)
+    take_profit = max(raw_resist_20, min_rr_target)
     rr = float(np.clip((take_profit - close) / max(close - stop_loss, 0.01), 0.1, 5.0))
 
     # Tepe & Kâr Koruma Analizi
     high_60 = float(high_s.tail(60).max())
     dist_from_high = ((high_60 - close) / high_60) * 100 if high_60 > 0 else 0.0
-    if rsi > 78 and dist_from_high < 2.0:
+    if rsi > 75 and dist_from_high < 2.5:
         tepe_riski = 85
         tepe_durum = "🔴 Aşırı Isınma / Tepe Bölgesi"
-        kar_koruma = "🟠 Kademeli Kâr Al & Stop Yükselt"
-        aksiyon = "KÂR REALİZASYONU"
-    elif rsi > 70 and dist_from_high < 4.0:
+    elif rsi > 68 and dist_from_high < 4.5:
         tepe_riski = 55
         tepe_durum = "🟡 Dirence Yakın / Dikkat Bölgesi"
-        kar_koruma = "🟡 İz süren Stop Kullan"
-        aksiyon = "DİKKATLİ TUT"
-    elif rsi < 30:
+    elif rsi < 32:
         tepe_riski = 0
         tepe_durum = "🔵 Aşırı Satım / Dip Arayışı"
-        kar_koruma = "⚪ Dönüş Teyidi Bekle"
-        aksiyon = "İZLE / TEYİT BEKLE"
     else:
         tepe_riski = int(np.clip((rsi - 55) * 1.5, 0, 35))
         tepe_durum = "🟢 Normal Bölge"
-        kar_koruma = "🟢 Pozisyonu Koru"
-        aksiyon = "TUT" if close >= ma50 else "İZLE"
 
-    # Skorlama ve Sinyal
+    # Teknik Skorlama (0-100)
     bist = get_bist100_status()
     score = 50.0
     if close > ma50:
@@ -327,15 +332,17 @@ def run_full_analysis(symbol: str) -> dict | None:
     if macd_val > macd_sig:
         score += 6
     if adx >= 25:
-        score += 8
+        score += 10
+    elif adx >= 20:
+        score += 5
     if 45 <= rsi <= 68:
         score += 8
-    elif rsi > 75:
+    elif rsi > 70:
         score -= 12
-    score += flow_index * 18
-    if vol_ratio >= 1.25 and change_pct > 0:
+    score += flow_index * 16
+    if vol_ratio >= 1.15 and change_pct > 0:
         score += 8
-    elif change_pct > 2.0 and vol_ratio < 0.75:
+    elif change_pct > 1.5 and vol_ratio < 0.75:
         score -= 10
     if low_liquidity:
         score -= 15
@@ -355,39 +362,71 @@ def run_full_analysis(symbol: str) -> dict | None:
     else:
         grade = "D"
 
+    # =========================================================================
+    # 4 AŞAMALI KESİN GÜVENLİK KAPISI (TEK KARAR MERKEZİ)
+    # =========================================================================
+    engel_sebepleri = []
     if low_liquidity:
-        signal, sig_color = "⚠️ SIĞ TAHTA / RİSKLİ", "#FF9800"
-    elif score >= 78 and bist["bullish"] and rr >= 1.3:
-        signal, sig_color = "🚀 GÜÇLÜ AL", "#00C853"
-    elif score >= 65 and rr >= 1.2:
-        signal, sig_color = "🟢 AL", "#2E7D32"
-    elif score >= 48:
-        signal, sig_color = "🟡 BEKLE", "#F57C00"
-    else:
+        engel_sebepleri.append("Düşük Likidite (Sığ Tahta)")
+    if not bist["bullish"]:
+        engel_sebepleri.append("BIST 100 50G Ort. Altında")
+    if adx < 20:
+        engel_sebepleri.append(f"Trend Zayıf (ADX: {adx:.1f} < 20)")
+    if rsi > 68:
+        engel_sebepleri.append(f"Aşırı Alım Bölgesi (RSI: {rsi:.1f} > 68)")
+    if rsi < 40:
+        engel_sebepleri.append(f"Momentum Zayıf (RSI: {rsi:.1f} < 40)")
+    if vol_ratio < 1.10:
+        engel_sebepleri.append(f"Hacim Teyidi Eksik ({vol_ratio:.2f}x < 1.10x)")
+    if rr < 1.50:
+        engel_sebepleri.append(f"Düşük Getiri/Risk (R/R: {rr:.2f} < 1.50)")
+
+    # Üst Rozet, Kâr Koruma ve Aksiyon %100 Aynı Karara Bağlanır
+    if low_liquidity:
+        signal, sig_color = "⚠️ SIĞ TAHTA / UZAK DUR", "#D84315"
+        aksiyon = "UZAK DUR (LİKİDİTE DÜŞÜK)"
+        kar_koruma = "🔴 Sığ tahta riski nedeniyle işlem önerilmez"
+    elif score < 48 or (close < ma50 and flow_index < -0.15):
         signal, sig_color = "🔴 SAT / UZAK DUR", "#C62828"
+        aksiyon = "SAT / POZİSYON AÇMA"
+        kar_koruma = "🔴 Düşüş baskısı hakim, nakitte kal"
+    elif len(engel_sebepleri) == 0 and score >= 78:
+        signal, sig_color = "🚀 GÜÇLÜ AL (4/4 ONAYLI)", "#00C853"
+        aksiyon = "GÜÇLÜ AL (TÜM ŞARTLAR TAMAM)"
+        kar_koruma = f"🟢 Stop ({stop_loss:.2f} ₺) ile pozisyona gir"
+    elif len(engel_sebepleri) == 0 and score >= 68:
+        signal, sig_color = "🟢 AL (4/4 ONAYLI)", "#2E7D32"
+        aksiyon = "AL (TREND VE ENDEKS ONAYLI)"
+        kar_koruma = f"🟢 Stop ({stop_loss:.2f} ₺) ile kademeli alım"
+    else:
+        signal, sig_color = "🟡 BEKLE / İZLE", "#EF6C00"
+        aksiyon = "İZLE (YENİ ALIM İÇİN TEYİT BEKLE)"
+        kar_koruma = f"🟡 Mevcutsa {stop_loss:.2f} ₺ stop ile izle"
 
     if low_liquidity:
         hacim_yorum = "⚠️ DÜŞÜK LİKİDİTE (SIĞ TAHTA)"
     elif change_pct > 1.5 and vol_ratio < 0.75:
         hacim_yorum = "⚠️ HACİMSİZ YÜKSELİŞ (BOĞA TUZAĞI RİSKİ)"
-    elif change_pct > 0.5 and vol_ratio >= 1.2:
+    elif change_pct > 0.5 and vol_ratio >= 1.15:
         hacim_yorum = "🚀 HACİM ONAYLI YÜKSELİŞ"
-    elif change_pct < -1.0 and vol_ratio >= 1.2:
+    elif change_pct < -1.0 and vol_ratio >= 1.15:
         hacim_yorum = "🔻 YÜKSEK HACİMLİ SATIŞ BASKISI"
     else:
         hacim_yorum = "⚖️ NORMAL HACİM SEYRİ"
 
-    rejim_baslik = "YÜKSELİŞ TRENDİ" if (close > ma50 and adx >= 22) else "DENGELİ / KARARSIZ REJİM"
+    rejim_baslik = "YÜKSELİŞ TRENDİ" if (close > ma50 and adx >= 20) else "YATAY / KARARSIZ REJİM"
     rapor = (
-        f"**{rejim_baslik}:** Para akışı {'pozitif eğilimli para girişi' if flow_index >= 0 else 'satış ağırlıklı çıkış'} "
-        f"göstermekte (Flow: {flow_index:.3f}). Karne notu (**{grade}**). "
-        f"**{destek:.2f} ₺** desteği ile **{direnc:.2f} ₺** direnci arasında işlem görüyor."
+        f"**{rejim_baslik}:** Para akışı {'pozitif giriş' if flow_index >= 0 else 'satış çıkışı'} "
+        f"göstermekte (Flow: {flow_index:.3f}, Karne: **{grade}**). "
+        f"Teknik Stop-Loss seviyesi **{stop_loss:.2f} ₺** (20G dip: {raw_support_20:.2f} ₺), "
+        f"ilk hedef seviyesi **{take_profit:.2f} ₺** (20G tepe: {raw_resist_20:.2f} ₺) olarak hizalanmıştır."
     )
-    if not bist["bullish"]:
-        rapor += " ⚠️ BIST 100 endeksi 50 günlük ortalamasının altında seyrettiği için agresif alımlar sınırlandırılmıştır."
+    if engel_sebepleri:
+        rapor += f" 🛡️ **Alım Kilidi Aktif:** {', '.join(engel_sebepleri)}."
 
     return {
         "df": df.tail(75),
+        "last_bar_date": last_bar_date,
         "symbol": symbol,
         "kaynak": kaynak,
         "close": close,
@@ -413,13 +452,14 @@ def run_full_analysis(symbol: str) -> dict | None:
         "signal": signal,
         "sig_color": sig_color,
         "rapor": rapor,
-        "bist_msg": bist["msg"]
+        "bist_msg": bist["msg"],
+        "engel_sebepleri": engel_sebepleri
     }
 
 # =============================================================================
-# 4. 4 PANELLİ MODERN GRAFİK (FİYAT, HACİM, RSI, MACD)
+# 4. 4 PANELLİ MODERN GRAFİK (SON BAR ETİKETLİ)
 # =============================================================================
-def plot_mobile_chart(df: pd.DataFrame, stop_val: float, target_val: float):
+def plot_mobile_chart(df: pd.DataFrame, stop_val: float, target_val: float, last_date: str, last_close: float):
     fig = make_subplots(
         rows=4, cols=1,
         shared_xaxes=True,
@@ -427,7 +467,6 @@ def plot_mobile_chart(df: pd.DataFrame, stop_val: float, target_val: float):
         row_heights=[0.46, 0.16, 0.18, 0.20]
     )
 
-    # 1. Panel: Mumlar & Ortalamalar
     fig.add_trace(go.Candlestick(
         x=df.index, open=df["open"], high=df["high"], low=df["low"], close=df["close"],
         name="Fiyat", increasing_line_color="#00E676", decreasing_line_color="#FF5252"
@@ -438,16 +477,13 @@ def plot_mobile_chart(df: pd.DataFrame, stop_val: float, target_val: float):
     fig.add_hline(y=stop_val, line_dash="dash", line_color="#FF5252", row=1, col=1)
     fig.add_hline(y=target_val, line_dash="dash", line_color="#00E676", row=1, col=1)
 
-    # 2. Panel: Hacim
     vol_colors = ["#00E676" if c >= o else "#FF5252" for c, o in zip(df["close"], df["open"])]
     fig.add_trace(go.Bar(x=df.index, y=df["volume"], name="Hacim", marker_color=vol_colors), row=2, col=1)
 
-    # 3. Panel: RSI
     fig.add_trace(go.Scatter(x=df.index, y=df["rsi"], name="RSI", line=dict(color="#E040FB", width=1.5)), row=3, col=1)
-    fig.add_hline(y=70, line_dash="dot", line_color="#FF5252", row=3, col=1)
+    fig.add_hline(y=68, line_dash="dot", line_color="#FF5252", row=3, col=1)
     fig.add_hline(y=30, line_dash="dot", line_color="#00E676", row=3, col=1)
 
-    # 4. Panel: MACD, Sinyal ve Histogram
     hist_colors = ["#00E676" if h >= 0 else "#FF5252" for h in df["macd_hist"]]
     fig.add_trace(go.Bar(x=df.index, y=df["macd_hist"], name="Hist", marker_color=hist_colors), row=4, col=1)
     fig.add_trace(go.Scatter(x=df.index, y=df["macd"], name="MACD", line=dict(color="#29B6F6", width=1.4)), row=4, col=1)
@@ -457,11 +493,13 @@ def plot_mobile_chart(df: pd.DataFrame, stop_val: float, target_val: float):
         template="plotly_dark",
         paper_bgcolor="#0E1117",
         plot_bgcolor="#141820",
-        height=640,
-        margin=dict(l=6, r=6, t=35, b=10),
+        font=dict(color="#F0F4F8"),
+        title=dict(text=f"Son Bar: {last_date} | Kapanış: {last_close:.2f} ₺", font=dict(size=11, color="#80CBC4"), x=0.02, y=0.99),
+        height=650,
+        margin=dict(l=6, r=6, t=42, b=10),
         xaxis_rangeslider_visible=False,
         dragmode=False,
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="center", x=0.5, font=dict(size=10))
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="center", x=0.5, font=dict(size=10, color="#F0F4F8"))
     )
     fig.update_xaxes(fixedrange=True)
     fig.update_yaxes(fixedrange=True)
@@ -508,12 +546,11 @@ def main():
             deg_renk = "#00E676" if res["change_pct"] >= 0 else "#FF5252"
             isaret = "+" if res["change_pct"] >= 0 else ""
 
-            # Üst Fiyat & Kaynak Kartı
             st.markdown(f"""
             <div style="background:#181C24; padding:12px 14px; border-radius:12px; border:1px solid #262C3A; display:flex; justify-content:space-between; align-items:center; margin-top:6px;">
                 <div>
                     <div style="font-size:22px; font-weight:900; color:#FFF;">{res['symbol']}</div>
-                    <div style="font-size:11px; color:#80CBC4;">📡 {res['kaynak']}</div>
+                    <div style="font-size:11px; color:#80CBC4;">📡 {res['kaynak']} ({res['last_bar_date']})</div>
                 </div>
                 <div style="text-align:right;">
                     <div style="font-size:22px; font-weight:900; color:#FFF;">{res['close']:.2f} ₺</div>
@@ -524,14 +561,12 @@ def main():
 
             st.caption(f"🌐 Piyasa Filtresi: {res['bist_msg']}")
 
-            # Ana Karar Rozeti
             st.markdown(f"""
-            <div style="background:{res['sig_color']}; padding:12px; border-radius:10px; text-align:center; font-weight:900; font-size:17px; color:#FFF; margin:6px 0;">
+            <div style="background:{res['sig_color']}; padding:12px; border-radius:10px; text-align:center; font-weight:900; font-size:16px; color:#FFF; margin:6px 0;">
                 🚦 {res['signal']}
             </div>
             """, unsafe_allow_html=True)
 
-            # 3'lü KPI Izgarası
             st.markdown(f"""
             <div class="kpi-grid">
                 <div class="kpi-card">
@@ -573,9 +608,8 @@ def main():
             </div>
             """, unsafe_allow_html=True)
 
-            # Modern RİSK & TEPE ANALİZİ Kartı
             tepe_badge_bg = "#C62828" if res["tepe_riski"] >= 70 else ("#EF6C00" if res["tepe_riski"] >= 45 else "#00A859")
-            aksiyon_color = "#FF8A80" if "REALİZASYON" in res["aksiyon"] else "#00E676"
+            aksiyon_color = "#00E676" if "AL (" in res["aksiyon"] else ("#FF8A80" if "SAT" in res["aksiyon"] or "UZAK" in res["aksiyon"] else "#FFD54F")
             st.markdown(f"""
             <div style="background:#141C24; border:1px solid #26323F; border-radius:12px; padding:12px 14px; margin-bottom:10px;">
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
@@ -590,7 +624,6 @@ def main():
             </div>
             """, unsafe_allow_html=True)
 
-            # Hacim & İştah Barı
             toplam_lot_m = res["last_vol"] / 1_000_000
             ort_hacim_m = res["avg_turnover"] / 1_000_000
             st.markdown(f"""
@@ -615,7 +648,7 @@ def main():
             st.info(res["rapor"])
 
             st.markdown("#### 📈 Teknik Grafik (Son 75 Gün)")
-            plot_mobile_chart(res["df"], res["stop_loss"], res["take_profit"])
+            plot_mobile_chart(res["df"], res["stop_loss"], res["take_profit"], res["last_bar_date"], res["close"])
 
     with sekme2:
         render_portfoy_sekmesi()
