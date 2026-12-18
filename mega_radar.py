@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Mega Radar v2 - Tüm BIST Paralel Tarama Motoru (mega_radar.py)
-- Tüm BIST hisselerini (bist_hisseler.csv + İş Yatırım canlı tablosu), BIST 30'u veya özel listenizi tarar.
-- ThreadPoolExecutor ile 10 paralel koldan hızlı tarama yapar; iPhone Safari'nin donmasını önler.
-- Sığ tahtaları (25M TL altı hacim) eler, BIST 100 koruması ve ATR Stop-Loss hesaplar.
+Mega Radar v3 - 4 Aşamalı Güvenlik Kapılı Tüm BIST Tarayıcı (mega_radar-v3.py)
+- main.py ile birebir aynı 4 güvenlik kapısını (ADX>=20, BIST100>=MA50, 40<=RSI<=68, R/R>=1.50) uygular.
+- Tüm BIST hisselerini 10 paralel koldan hızlıca tarar.
 """
 
 import os
@@ -19,9 +18,6 @@ import streamlit as st
 
 logging.getLogger("streamlit.runtime.scriptrunner.script_runner").setLevel(logging.CRITICAL)
 
-# =============================================================================
-# 1. HİSSE LİSTESİ KAYNAKLARI
-# =============================================================================
 DEFAULT_BIST30 = [
     "AEFES", "AKBNK", "ALARK", "ASELS", "ASTOR", "BIMAS", "BRSAN", "DOAS",
     "EKGYO", "ENKAI", "EREGL", "FROTO", "GARAN", "GUBRF", "HEKTS", "ISCTR",
@@ -54,7 +50,6 @@ def get_bist100_bullish() -> bool:
         return True
 
 def get_isyatirim_all_prices() -> dict:
-    """Tek istekte tüm BIST hisselerinin güncel fiyatını sözlük olarak döner."""
     prices = {}
     try:
         url = "https://www.isyatirim.com.tr/tr-tr/analiz/hisse/Sayfalar/default.aspx"
@@ -83,10 +78,7 @@ def get_isyatirim_all_prices() -> dict:
     return prices
 
 def get_all_bist_symbols(live_prices: dict) -> list:
-    """Önce canlı tablodan, yoksa depodaki bist_hisseler.csv dosyasından tüm BIST hisselerini toplar."""
     symbols = set(live_prices.keys())
-
-    # Deponuzdaki bist_hisseler.csv dosyasını da kontrol et
     csv_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bist_hisseler.csv")
     if os.path.isfile(csv_path):
         try:
@@ -99,14 +91,8 @@ def get_all_bist_symbols(live_prices: dict) -> list:
                 break
         except Exception:
             pass
+    return sorted(list(symbols)) if symbols else DEFAULT_BIST30
 
-    if not symbols:
-        return DEFAULT_BIST30
-    return sorted(list(symbols))
-
-# =============================================================================
-# 2. TEK HİSSE TARAMA MOTORU (PARALEL ÇALIŞMAYA UYGUN)
-# =============================================================================
 def scan_single_stock(symbol: str, live_price: float | None, bist_bullish: bool, min_hacim_tl: float = 25_000_000) -> dict | None:
     yf_sym = f"{symbol}.IS" if not symbol.endswith(".IS") else symbol
     try:
@@ -130,7 +116,6 @@ def scan_single_stock(symbol: str, live_price: float | None, bist_bullish: bool,
         avg_vol_20 = float(vol_ser.rolling(20, min_periods=1).mean().iloc[-1])
         avg_turnover = avg_vol_20 * close
 
-        # Sığ tahtaları baştan ele (Sermaye koruma filtresi)
         if avg_turnover < min_hacim_tl:
             return None
 
@@ -150,14 +135,14 @@ def scan_single_stock(symbol: str, live_price: float | None, bist_bullish: bool,
 
         vol_ratio = float(vol_ser.iloc[-1]) / max(avg_vol_20, 1.0)
 
-        destek_20 = float(low_ser.tail(20).min())
-        direnc_20 = float(high_ser.tail(20).max())
+        # Hizalı Stop-Loss ve Hedef (main.py ile birebir aynı)
+        raw_support_20 = float(low_ser.tail(20).min())
+        raw_resist_20 = float(high_ser.tail(20).max())
         safe_atr = atr if atr > 0 else close * 0.025
-        stop_loss = max(close - 2.0 * safe_atr, destek_20 * 0.99)
-        if stop_loss >= close:
+        stop_loss = max(close - 1.8 * safe_atr, raw_support_20 * 0.985)
+        if stop_loss >= close * 0.98:
             stop_loss = close - 1.5 * safe_atr
-        take_profit = max(direnc_20, close + 3.0 * safe_atr)
-
+        take_profit = max(raw_resist_20, close + 1.5 * (close - stop_loss))
         rr = float(np.clip((take_profit - close) / max(close - stop_loss, 0.01), 0.1, 5.0))
 
         score = 50.0
@@ -165,12 +150,14 @@ def scan_single_stock(symbol: str, live_price: float | None, bist_bullish: bool,
             score += 10
         if adx >= 25:
             score += 10
+        elif adx >= 20:
+            score += 5
         if 45 <= rsi <= 68:
             score += 8
-        elif rsi > 75:
-            score -= 10
-        score += flow_index * 20
-        if vol_ratio >= 1.3 and change_pct > 0:
+        elif rsi > 70:
+            score -= 12
+        score += flow_index * 18
+        if vol_ratio >= 1.15 and change_pct > 0:
             score += 8
         if not bist_bullish:
             score -= 8
@@ -188,14 +175,23 @@ def scan_single_stock(symbol: str, live_price: float | None, bist_bullish: bool,
         else:
             grade = "D"
 
-        if score >= 78 and bist_bullish and rr >= 1.3:
-            signal = "🚀 GÜÇLÜ AL"
-        elif score >= 65 and rr >= 1.2:
-            signal = "🟢 AL"
-        elif score >= 48:
-            signal = "⚪ BEKLE"
-        else:
+        # 4 Aşamalı Kesin Güvenlik Kapısı
+        kapilar_tamam = (
+            bist_bullish and
+            adx >= 20 and
+            40 <= rsi <= 68 and
+            vol_ratio >= 1.10 and
+            rr >= 1.50
+        )
+
+        if score < 48 or (close < ma50 and flow_index < -0.15):
             signal = "🔴 SAT / UZAK DUR"
+        elif kapilar_tamam and score >= 78:
+            signal = "🚀 GÜÇLÜ AL"
+        elif kapilar_tamam and score >= 68:
+            signal = "🟢 AL"
+        else:
+            signal = "🟡 BEKLE / İZLE"
 
         return {
             "Hisse": symbol,
@@ -214,9 +210,6 @@ def scan_single_stock(symbol: str, live_price: float | None, bist_bullish: bool,
     except Exception:
         return None
 
-# =============================================================================
-# 3. MOBİL MEGA RADAR ARAYÜZÜ
-# =============================================================================
 def render_mega_radar():
     st.markdown("""
         <style>
@@ -231,7 +224,7 @@ def render_mega_radar():
         </style>
     """, unsafe_allow_html=True)
 
-    st.markdown("### 📡 Mega Radar (Tüm BIST Tarayıcı)")
+    st.markdown("### 📡 Mega Radar (4/4 Güvenlik Kapılı Tarayıcı)")
 
     liste_secimi = st.radio(
         "Tarama Kapsamı:",
@@ -248,7 +241,7 @@ def render_mega_radar():
 
     col_f1, col_f2 = st.columns(2)
     with col_f1:
-        sadece_al = st.checkbox("Sadece AL Sinyalleri", value=True)
+        sadece_al = st.checkbox("Sadece Onaylı AL", value=True)
     with col_f2:
         hacim_patlamasi = st.checkbox("Hacim Artışı (>1.2x)", value=False)
 
@@ -309,10 +302,10 @@ def render_mega_radar():
         if hacim_patlamasi:
             df_res = df_res[df_res["Hacim X"] >= 1.2]
 
-        st.success(f"✅ **{toplam}** hisse tarandı! Kriterlere uyan **{len(df_res)}** hisse bulundu (İlk 40 gösteriliyor).")
+        st.success(f"✅ **{toplam}** hisse tarandı! Kriterlere uyan **{len(df_res)}** hisse bulundu.")
 
         if not bist_bullish:
-            st.warning("⚠️ BIST 100 endeksi 50 günlük ortalamasının altında olduğu için sistem korumacı modda tarama yaptı.")
+            st.warning("⚠️ BIST 100 endeksi 50 günlük ortalamasının altında olduğu için güvenlik kilidi aktif (AL sinyalleri kapalı).")
 
         for _, row in df_res.head(40).iterrows():
             sinyal = row["Sinyal"]
@@ -334,7 +327,7 @@ def render_mega_radar():
                 </div>
                 <div style="display:flex; justify-content:space-between; font-size:12px; color:#B0BEC5; margin-top:8px;">
                     <span><b>Sinyal:</b> <span style="color:{border_c}; font-weight:700;">{sinyal}</span></span>
-                    <span><b>Hacim:</b> {row['Hacim X']:.2f}x</span>
+                    <span><b>ADX:</b> {row['ADX']:.1f}</span>
                     <span><b>RSI:</b> {row['RSI']:.1f}</span>
                 </div>
                 <div style="display:flex; justify-content:space-between; font-size:11px; color:#90A4AE; margin-top:6px; padding-top:6px; border-top:1px dashed #2C3344;">
