@@ -1,5 +1,4 @@
 
-
 # -*- coding: utf-8 -*-
 """
 Borsa Analiz & Risk Yönetim Merkezi (main.py / Denemeborsa.py)
@@ -56,8 +55,8 @@ st.markdown("""
         background-color: #0E1117 !important;
         color: #F0F4F8 !important;
     }
-    /* Tüm Etiketler, Başlıklar ve Sekme İsimleri (Hisse Kodu, Lot Adedi, ANALİZ, RADAR vb.) */
-    label, p, span, div, h1, h2, h3, h4,
+    /* Tüm Etiketler, Başlıklar ve Sekme İsimleri */
+    label, p, h1, h2, h3, h4,
     [data-testid="stWidgetLabel"] p,
     [data-testid="stMarkdownContainer"] p,
     button[data-baseweb="tab"] p {
@@ -73,7 +72,7 @@ st.markdown("""
         border-bottom: 3px solid #00E676 !important;
         background-color: #1F2633 !important;
     }
-    /* Giriş Kutuları (iOS Auto-Zoom Engelli ve Net Kontrastlı) */
+    /* Giriş Kutuları (iOS Auto-Zoom Engelli) */
     input, textarea, select {
         font-size: 16px !important;
         min-height: 44px !important;
@@ -99,6 +98,37 @@ st.markdown("""
         color: #FFFFFF !important;
         border: 1px solid #1E7A85 !important;
     }
+    /* 3'lü Mobil KPI Kart Izgarası */
+    .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+        margin-top: 8px;
+        margin-bottom: 10px;
+    }
+    .kpi-card {
+        background-color: #181C24;
+        border: 1px solid #262C3A;
+        border-radius: 10px;
+        padding: 10px 6px;
+        text-align: center;
+    }
+    .kpi-label {
+        font-size: 11px;
+        color: #9AA5B4 !important;
+        margin-bottom: 3px;
+    }
+    .kpi-value {
+        font-size: 15px;
+        font-weight: 800;
+        color: #FFFFFF !important;
+    }
+    /* Alt Kısımdaki Strateji Raporu Kutusu (st.info) Koyu Tema Uyumu */
+    [data-testid="stAlert"] {
+        background-color: #182232 !important;
+        border: 1px solid #2B3B54 !important;
+        color: #F0F4F8 !important;
+    }
     .block-container {
         padding-top: 0.8rem !important;
         padding-bottom: 2.5rem !important;
@@ -108,6 +138,7 @@ st.markdown("""
     }
     </style>
 """, unsafe_allow_html=True)
+
 
 
 # =============================================================================
