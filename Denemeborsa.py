@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-Mobil Uyumlu (iPhone / Android Safari) BIST Hisse Analiz Motoru (Denemeborsa-v2.py)
-- iOS otomatik yakınlaştırma (auto-zoom) ve odak kilitlenme koruması (16px input standardı)
-- Tek el kullanımına uygun kompakt KPI kartları ve mobilde yan yana 3'lü ızgara düzeni
-- Dokunmatik ekranda yanlışlıkla yakınlaştırmayı (pinch/scroll zoom) önleyen sabit grafik
-- Canlı fiyat entegrasyonu sonrası indikatörlerin yeniden hesaplanması + BIST 100 & Likidite koruması
+Anlık Veri & Mobil Uyumlu BIST Hisse Analiz Motoru (Denemeborsa-v3.py)
+- Önbelleksiz anlık fiyat motoru: Seans içi İş Yatırım / 1dk canlı bar, seans dışı kesinleşmiş günlük kapanış
+- Seans içi 30 saniyede bir otomatik canlı yenileme
+- iPhone / Android Safari uyumlu (16px auto-zoom korumalı input, 3'lü kompakt KPI kartları, sabit grafik)
+- BIST 100 (XU100) piyasa koruması, hacim normalizasyonu ve ATR dinamik Stop-Loss
 """
 
 # =============================================================================
@@ -93,8 +93,9 @@ def _clean_yfinance_df(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 if IS_STREAMLIT:
-    @st.cache_data(ttl=60)
-    def get_live_data(symbol: str, period="1y", interval="1d"):
+    @st.cache_data(ttl=300)
+    def get_history_data(symbol: str, period="1y", interval="1d"):
+        """Tarihsel mum verilerini 5 dakikalık önbellekle hızlı çeker (son bar anlık fiyatla güncellenir)."""
         df = yf.download(symbol, period=period, interval=interval, auto_adjust=True, progress=False)
         return _clean_yfinance_df(df)
 
@@ -118,7 +119,7 @@ if IS_STREAMLIT:
         except Exception:
             return {"bullish": True, "close": 0.0, "ma50": 0.0, "change_pct": 0.0}
 else:
-    def get_live_data(symbol: str, period="1y", interval="1d"):
+    def get_history_data(symbol: str, period="1y", interval="1d"):
         df = yf.download(symbol, period=period, interval=interval, auto_adjust=True, progress=False)
         return _clean_yfinance_df(df)
 
@@ -138,7 +139,7 @@ def load_model() -> dict | None:
         return None
 
 # =============================================================================
-# 5. CANLI FİYAT VE PİYASA SAATİ KONTROLÜ
+# 5. ANLIK FİYAT VE PİYASA SAATİ KONTROLÜ (ÖNBELLEKSİZ)
 # =============================================================================
 def is_market_open(strict: bool = True) -> bool:
     now = datetime.now(ZoneInfo("Europe/Istanbul"))
@@ -162,9 +163,14 @@ def get_intraday_progress() -> float:
     return max(progress, 0.05)
 
 def get_isyatirim_price(symbol: str) -> float | None:
+    """İş Yatırım üzerinden önbelleksiz, doğrudan anlık hisse fiyatı çeker."""
     try:
         url = "https://www.isyatirim.com.tr/tr-tr/analiz/hisse/Sayfalar/default.aspx"
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        headers = {
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache"
+        }
         resp = requests.get(url, headers=headers, timeout=5)
         if resp.status_code != 200:
             return None
@@ -188,29 +194,44 @@ def get_isyatirim_price(symbol: str) -> float | None:
         return None
     return None
 
-def get_live_price(symbol: str) -> float | None:
-    price = get_isyatirim_price(symbol)
-    if price and price > 0:
-        return price
-
+def get_live_price(symbol: str) -> tuple[float | None, str]:
+    """
+    Seans içinde anlık fiyatı, seans kapalıyken kesinleşmiş gün sonu kapanış fiyatını döner.
+    Dönüş: (fiyat, veri_kaynagi_etiketi)
+    """
     yf_symbol = symbol if symbol.endswith(".IS") else f"{symbol}.IS"
+
+    # 1. Önce İş Yatırım tablosundan güncel fiyatı dene (Seans içi anlık ve seans sonu net kapanış)
+    live_is = get_isyatirim_price(symbol)
+    if live_is and live_is > 0:
+        return live_is, "Anlık (İş Yatırım)"
+
+    # 2. Piyasa KAPALIYSA: Hatalı fast_info yerine kesinleşmiş günlük kapanışı (1d) al
+    if not is_market_open(strict=False):
+        try:
+            df_daily = yf.download(yf_symbol, period="5d", interval="1d", auto_adjust=True, progress=False)
+            if df_daily is not None and not df_daily.empty:
+                if isinstance(df_daily.columns, pd.MultiIndex):
+                    df_daily.columns = df_daily.columns.get_level_values(0)
+                val = float(df_daily["Close"].iloc[-1])
+                if val > 0:
+                    return val, "Kesin Kapanış (BIST)"
+        except Exception:
+            pass
+
+    # 3. Piyasa AÇIKSA ve İş Yatırım yanıt vermediyse 1 dakikalık en güncel barı al
     try:
-        ticker = yf.Ticker(yf_symbol)
-        if hasattr(ticker, "fast_info"):
-            fi = ticker.fast_info
-            lp = fi.get("lastPrice") if isinstance(fi, dict) else getattr(fi, "lastPrice", None)
-            if lp and float(lp) > 0:
-                return float(lp)
-        df_intraday = yf.download(yf_symbol, period="1d", interval="5m", auto_adjust=True, progress=False)
+        df_intraday = yf.download(yf_symbol, period="1d", interval="1m", auto_adjust=True, progress=False)
         if df_intraday is not None and not df_intraday.empty:
             if isinstance(df_intraday.columns, pd.MultiIndex):
                 df_intraday.columns = df_intraday.columns.get_level_values(0)
             val = float(df_intraday["Close"].iloc[-1])
             if val > 0:
-                return val
+                return val, "Canlı 1dk (YF)"
     except Exception:
         pass
-    return None
+
+    return None, "Günlük Bar"
 
 # =============================================================================
 # 6. İNDİKATÖR VE PARA AKIŞI MOTORU
@@ -599,7 +620,8 @@ def analyze(df: pd.DataFrame, model: dict | None, features: list, symbol: str = 
 
     df = _clean_yfinance_df(df)
 
-    live_price = get_live_price(symbol)
+    # Önbelleksiz anlık / kesin kapanış fiyatını çek ve son bara uygula
+    live_price, price_source = get_live_price(symbol)
     if live_price and live_price > 0:
         close = float(live_price)
         idx = df.index[-1]
@@ -609,6 +631,7 @@ def analyze(df: pd.DataFrame, model: dict | None, features: list, symbol: str = 
     else:
         close = float(df["close"].iloc[-1])
 
+    # İndikatörleri güncel son fiyata göre yeniden hesapla
     df = add_indicators(df)
 
     rsi = float(df["rsi"].iloc[-1])
@@ -676,6 +699,7 @@ def analyze(df: pd.DataFrame, model: dict | None, features: list, symbol: str = 
 
     result = {
         "price": close,
+        "price_source": price_source,
         "gunluk_getiri": gunluk_getiri,
         "rsi": rsi,
         "adx": adx,
@@ -755,12 +779,12 @@ def create_technical_chart(df: pd.DataFrame):
 
     fig.update_layout(
         template="plotly_dark",
-        height=560,  # Mobil ekranlarda kaydırmayı kilitlememesi için ideal yükseklik
+        height=560,
         margin=dict(l=35, r=10, t=30, b=20),
         showlegend=True,
         legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0, font=dict(size=10)),
         hovermode="x",
-        dragmode=False  # Dokunmatik ekranda parmak kaydırmayı engellemez
+        dragmode=False
     )
     fig.update_xaxes(rangeslider_visible=False, fixedrange=True)
     fig.update_yaxes(fixedrange=True)
@@ -780,7 +804,6 @@ if IS_STREAMLIT:
 
     st.markdown("""
         <style>
-        /* Genel Mobil Arka Plan ve Boşluk Optimizasyonu */
         .stApp {
             background-color: #0E1117;
             color: #FFFFFF;
@@ -793,14 +816,13 @@ if IS_STREAMLIT:
             max-width: 100% !important;
         }
 
-        /* iOS Safari Otomatik Yakınlaştırma (Auto-Zoom) ve Odak Kilitlenme Koruması */
+        /* iOS Safari Auto-Zoom ve Odak Kilitlenme Koruması */
         input, textarea, select, [data-baseweb="input"] input {
             font-size: 16px !important;
             line-height: 1.4 !important;
             min-height: 44px !important;
         }
 
-        /* Dokunmatik Ekran Buton Standardı (En az 44px yükseklik) */
         div.stFormSubmitButton > button, div.stButton > button {
             background: linear-gradient(135deg, #0F8A72 0%, #134E56 100%) !important;
             color: #FFFFFF !important;
@@ -813,7 +835,6 @@ if IS_STREAMLIT:
             box-shadow: 0 3px 8px rgba(0, 0, 0, 0.35) !important;
         }
 
-        /* Sekme (Tab) Barı Yatay Kaydırılabilir ve Kompakt */
         div[data-baseweb="tab-list"] {
             gap: 4px !important;
             overflow-x: auto !important;
@@ -826,7 +847,6 @@ if IS_STREAMLIT:
             font-weight: 600 !important;
         }
 
-        /* Mobil 3'lü Kompakt KPI Kartları */
         .kpi-grid {
             display: grid;
             grid-template-columns: repeat(3, 1fr);
@@ -863,10 +883,11 @@ if IS_STREAMLIT:
     """, unsafe_allow_html=True)
 
     tr_zamani = datetime.now(ZoneInfo("Europe/Istanbul")).strftime("%H:%M:%S")
+    piyasa_durum_etiket = "🟢 Seans Açık" if is_market_open(strict=True) else "🔴 Seans Kapalı"
     st.markdown(f"""
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-            <span style="font-size:20px; font-weight:800; color:#FFFFFF;">📈 Borsa Mobil</span>
-            <span style="font-size:12px; color:#8E9BAE; background:#181C24; padding:4px 8px; border-radius:6px;">⏱️ {tr_zamani}</span>
+            <span style="font-size:19px; font-weight:800; color:#FFFFFF;">📈 Borsa Mobil</span>
+            <span style="font-size:11px; color:#B0BEC5; background:#181C24; padding:4px 8px; border-radius:6px;">{piyasa_durum_etiket} | {tr_zamani}</span>
         </div>
     """, unsafe_allow_html=True)
 
@@ -876,15 +897,16 @@ if IS_STREAMLIT:
         if "aktif_hisse" not in st.session_state:
             st.session_state.aktif_hisse = ""
 
+        # Seans açıkken 30 saniyede bir anlık fiyat ve sinyal yenilemesi
         if st.session_state.aktif_hisse and is_market_open(strict=True):
-            st_autorefresh(interval=60000, key="refresh_mobil")
+            st_autorefresh(interval=30000, key="refresh_mobil_live")
 
         with st.form(key="hisse_arama_formu", clear_on_submit=True):
             hisse_input = st.text_input(
-                "Hisse Kodu (Örn: THYAO, ASELS, TUREX):",
+                "Hisse Kodu (Örn: THYAO, MIATK, ASELS):",
                 placeholder="Hisse kodunu yazın..."
             )
-            submit_button = st.form_submit_button("🔍 Analiz Et")
+            submit_button = st.form_submit_button("🔍 Anlık Analiz Et")
             if submit_button and hisse_input:
                 st.session_state.aktif_hisse = hisse_input.strip().upper().replace(".IS", "")
                 st.rerun()
@@ -893,10 +915,10 @@ if IS_STREAMLIT:
             hisse_temiz = st.session_state.aktif_hisse
             sembol = f"{hisse_temiz}.IS"
 
-            with st.spinner(f"{hisse_temiz} verileri analiz ediliyor..."):
-                df_st = get_live_data(sembol, period="1y", interval="1d")
+            with st.spinner(f"{hisse_temiz} anlık verileri çekiliyor..."):
+                df_st = get_history_data(sembol, period="1y", interval="1d")
                 if df_st is None or df_st.empty:
-                    df_st = get_live_data(hisse_temiz, period="1y", interval="1d")
+                    df_st = get_history_data(hisse_temiz, period="1y", interval="1d")
                 model_st = load_model()
 
             if df_st is None or df_st.empty:
@@ -912,6 +934,7 @@ if IS_STREAMLIT:
                     gunluk_degisim = safe_float(result.get("gunluk_getiri"))
                     degisim_renk = "#00E676" if gunluk_degisim >= 0 else "#FF5252"
                     degisim_isaret = "+" if gunluk_degisim >= 0 else ""
+                    kaynak_etiket = result.get("price_source", "Anlık")
 
                     # Üst Özet Başlık Kartı
                     st.markdown(f"""
@@ -920,16 +943,17 @@ if IS_STREAMLIT:
                             <div>
                                 <div style="font-size: 22px; font-weight: 900; color: #FFFFFF;">{hisse_temiz}</div>
                                 <div style="font-size: 11px; color: #B0BEC5;">BIST 100: {bist_badge}</div>
+                                <div style="font-size: 10px; color: #80CBC4; margin-top:2px;">📡 {kaynak_etiket}</div>
                             </div>
                             <div style="text-align:right;">
-                                <div style="font-size: 22px; font-weight: 900; color: #FFFFFF;">{safe_float(result.get('price')):.2f} ₺</div>
-                                <div style="font-size: 13px; font-weight: 700; color: {degisim_renk};">{degisim_isaret}{gunluk_degisim:.2f}%</div>
+                                <div style="font-size: 23px; font-weight: 900; color: #FFFFFF;">{safe_float(result.get('price')):.2f} ₺</div>
+                                <div style="font-size: 14px; font-weight: 700; color: {degisim_renk};">{degisim_isaret}{gunluk_degisim:.2f}%</div>
                             </div>
                         </div>
                     </div>
                     """, unsafe_allow_html=True)
 
-                    # Karar Sinyal Kutusu (En üstte hemen görünür)
+                    # Karar Sinyal Kutusu
                     sinyal_metni = result.get("signal", "BEKLE").upper()
                     if "AL" in sinyal_metni and "İZLE" not in sinyal_metni:
                         box_color = "#1B5E20"
@@ -947,7 +971,7 @@ if IS_STREAMLIT:
                     </div>
                     """, unsafe_allow_html=True)
 
-                    # Mobilde Alt Alta Düşmeyen 3'lü Kompakt KPI Izgarası
+                    # 3'lü Kompakt KPI Izgarası
                     st.markdown(f"""
                     <div class="kpi-grid">
                         <div class="kpi-card">
@@ -1024,7 +1048,7 @@ if IS_STREAMLIT:
                     st.markdown("### 🤖 Strateji & Risk Raporu")
                     st.info(result.get("ai_comment", ""))
 
-                    # Mobil Dokunmatik Korumalı Grafik
+                    # Grafik
                     st.markdown("### 📈 Teknik Grafik (Son 75 Gün)")
                     df_chart_data = df_st.tail(75) if len(df_st) > 75 else df_st
                     fig = create_technical_chart(df_chart_data)
