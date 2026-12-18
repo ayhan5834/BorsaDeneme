@@ -51,65 +51,64 @@ st.set_page_config(page_title="Borsa Analiz & Risk", layout="centered", initial_
 
 st.markdown("""
     <style>
-    .stApp { background-color: #0E1117; color: #FFFFFF; }
-    [data-testid="stMainBlockContainer"] {
-        padding-top: 1rem !important;
-        padding-bottom: 3rem !important;
-        padding-left: 0.75rem !important;
-        padding-right: 0.75rem !important;
-        max-width: 650px !important;
+    /* Genel Koyu Arka Plan ve Parlak Okunaklı Yazılar */
+    .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
+        background-color: #0E1117 !important;
+        color: #F0F4F8 !important;
     }
+    /* Tüm Etiketler, Başlıklar ve Sekme İsimleri (Hisse Kodu, Lot Adedi, ANALİZ, RADAR vb.) */
+    label, p, span, div, h1, h2, h3, h4,
+    [data-testid="stWidgetLabel"] p,
+    [data-testid="stMarkdownContainer"] p,
+    button[data-baseweb="tab"] p {
+        color: #F0F4F8 !important;
+    }
+    /* Sekme Çubuğu (ANALİZ, PORTFÖY, RADAR, LOT HESAPLA) */
+    button[data-baseweb="tab"] {
+        background-color: #181C24 !important;
+        border-radius: 8px 8px 0 0 !important;
+        padding: 8px 10px !important;
+    }
+    button[data-baseweb="tab"][aria-selected="true"] {
+        border-bottom: 3px solid #00E676 !important;
+        background-color: #1F2633 !important;
+    }
+    /* Giriş Kutuları (iOS Auto-Zoom Engelli ve Net Kontrastlı) */
     input, textarea, select {
         font-size: 16px !important;
         min-height: 44px !important;
-        border-radius: 8px !important;
-    }
-    div.stFormSubmitButton > button, div.stButton > button {
-        background-color: #0F8A72 !important;
+        background-color: #1C222D !important;
         color: #FFFFFF !important;
-        font-size: 15px !important;
+        border: 1px solid #3A4458 !important;
+        -webkit-text-fill-color: #FFFFFF !important;
+    }
+    /* Form ve Expander Çerçeveleri */
+    [data-testid="stExpander"], [data-testid="stForm"] {
+        background-color: #141820 !important;
+        border: 1px solid #2A3242 !important;
+        border-radius: 10px !important;
+    }
+    /* Butonlar */
+    div.stButton > button, div.stFormSubmitButton > button {
+        width: 100% !important;
+        min-height: 46px !important;
+        font-size: 16px !important;
         font-weight: 700 !important;
-        min-height: 44px !important;
-        border-radius: 8px !important;
-        border: none !important;
+        border-radius: 10px !important;
+        background-color: #134E56 !important;
+        color: #FFFFFF !important;
+        border: 1px solid #1E7A85 !important;
     }
-    .kpi-grid {
-        display: grid;
-        grid-template-columns: repeat(3, 1fr);
-        gap: 8px;
-        margin: 10px 0;
-    }
-    .kpi-card {
-        background-color: #181C24;
-        border: 1px solid #262C3A;
-        border-radius: 10px;
-        padding: 10px 6px;
-        text-align: center;
-    }
-    .kpi-label { font-size: 11px; color: #9AA5B4; font-weight: 600; margin-bottom: 3px; }
-    .kpi-value { font-size: 16px; font-weight: 800; color: #FFFFFF; }
-    .section-box {
-        background-color: #181C24;
-        border: 1px solid #262C3A;
-        border-radius: 12px;
-        padding: 13px;
-        margin-bottom: 12px;
-    }
-    .section-title {
-        font-size: 12px;
-        color: #9AA5B4;
-        text-transform: uppercase;
-        font-weight: 700;
-        letter-spacing: 0.5px;
-        margin-bottom: 6px;
-    }
-    button[data-baseweb="tab"] {
-        font-size: 13px !important;
-        font-weight: 700 !important;
-        padding: 8px 10px !important;
+    .block-container {
+        padding-top: 0.8rem !important;
+        padding-bottom: 2.5rem !important;
+        padding-left: 0.7rem !important;
+        padding-right: 0.7rem !important;
+        max-width: 100% !important;
     }
     </style>
 """, unsafe_allow_html=True)
+
 
 # =============================================================================
 # 2. VERİ ÇEKME VE PİYASA KONTROL MOTORU
