@@ -9,3 +9,5 @@ streamlit-autorefresh
 scikit-learn
 xgboost
 lightgbm
+requests
+lxml
