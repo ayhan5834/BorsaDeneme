@@ -1,343 +1,218 @@
 # -*- coding: utf-8 -*-
 """
-Mega Radar v3 - 4 Aşamalı Güvenlik Kapılı Tüm BIST Tarayıcı (mega_radar-v3.py)
-- main.py ile birebir aynı 4 güvenlik kapısını (ADX>=20, BIST100>=MA50, 40<=RSI<=68, R/R>=1.50) uygular.
-- Tüm BIST hisselerini 10 paralel koldan hızlıca tarar.
+Mega Radar (BIST Toplu Tarama Motoru - TradingView Scanner API Entegreli)
+- Tek bir HTTP isteği ile BIST'teki tüm 600+ hisseyi ~1 saniyede tarar.
+- BYF/Endeks/Sertifika kodlarını (ZRE20, ZPT10, ZPLIB, GLDTR, USDTR vb.) otomatik ayıklar.
+- RSI (45-68), ADX (>=20), MA50 üstü, 20 günlük direnç kırılımı/yakınlığı ve
+  25 Milyon TL üzeri likidite filtrelerini doğrudan uygular.
 """
 
-import os
-import logging
-import requests
-from io import StringIO
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from __future__ import annotations
+
+import datetime as dt
+import re
+from zoneinfo import ZoneInfo
+
 import numpy as np
 import pandas as pd
-import ta
-import yfinance as yf
+import requests
 import streamlit as st
 
-logging.getLogger("streamlit.runtime.scriptrunner.script_runner").setLevel(logging.CRITICAL)
+TR_TZ = ZoneInfo("Europe/Istanbul")
 
-DEFAULT_BIST30 = [
-    "AEFES", "AKBNK", "ALARK", "ASELS", "ASTOR", "BIMAS", "BRSAN", "DOAS",
-    "EKGYO", "ENKAI", "EREGL", "FROTO", "GARAN", "GUBRF", "HEKTS", "ISCTR",
-    "KCHOL", "KONTR", "KOZAL", "KRDMD", "MGROS", "MIATK", "ODAS", "PETKM",
-    "PGSUS", "SAHOL", "SASA", "SISE", "TCELL", "THYAO", "TOASO", "TUPRS", "YKBNK"
-]
+# Hisse senedi olmayan BIST kodları (BYF, Altın/Döviz sertifikaları, endeksler)
+EXCLUDED_PREFIXES = ("Z30", "ZPL", "ZPT", "ZRE", "ZSR", "ZPB", "ZGO", "APX", "OPX", "OPT", "OPK")
+EXCLUDED_EXACT = {"ALTIN", "USDTR", "EURTR", "GLDTR", "GMSTR", "QTEMZ", "DMLKT", "ZGOLD", "ZPBDL"}
 
-def _clean_df(df: pd.DataFrame) -> pd.DataFrame:
-    if df is not None and not df.empty:
-        df = df.copy()
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        df = df.loc[:, ~df.columns.duplicated()]
-        df.columns = [str(col).lower().strip() for col in df.columns]
-        for col in ["open", "high", "low", "close", "volume"]:
-            if col in df.columns:
-                df[col] = pd.to_numeric(df[col], errors="coerce")
-        df = df.dropna(subset=["close"]).ffill().bfill()
-    return df
 
-@st.cache_data(ttl=300)
-def get_bist100_bullish() -> bool:
+def _is_valid_equity(ticker: str) -> bool:
+    clean = ticker.replace("BIST:", "").strip().upper()
+    if not clean or clean in EXCLUDED_EXACT:
+        return False
+    if clean.startswith(EXCLUDED_PREFIXES):
+        return False
+    return True
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def scan_all_bist_tradingview(bust: int = 0) -> pd.DataFrame:
+    """
+    TradingView Turkey Scanner üzerinden tüm BIST paylarını tek seferde çeker.
+    Dönüş kolonları: Sembol, Fiyat, Değişim %, Hacim (TL), RSI, ADX, MA50, MA200, High20, Low20
+    """
+    _ = bust
+    url = "https://scanner.tradingview.com/turkey/scan"
+    payload = {
+        "filter": [
+            {"left": "exchange", "operation": "equal", "right": "BIST"},
+            {"left": "is_primary", "operation": "equal", "right": True},
+        ],
+        "options": {"lang": "tr"},
+        "markets": ["turkey"],
+        "symbols": {"query": {"types": ["stock"]}, "tickers": []},
+        "columns": [
+            "name",
+            "close",
+            "change",
+            "volume",
+            "Value.Traded",
+            "RSI",
+            "ADX",
+            "SMA50",
+            "SMA200",
+            "High.1M",
+            "Low.1M",
+            "MACD.macd",
+            "MACD.signal",
+        ],
+        "sort": {"sortBy": "Value.Traded", "sortOrder": "desc"},
+        "range": [0, 750],
+    }
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Content-Type": "application/json",
+    }
+
     try:
-        df_xu = yf.download("XU100.IS", period="4mo", interval="1d", auto_adjust=True, progress=False)
-        df_xu = _clean_df(df_xu)
-        if df_xu is None or len(df_xu) < 50:
-            return True
-        return float(df_xu["close"].iloc[-1]) >= float(df_xu["close"].rolling(50).mean().iloc[-1])
+        resp = requests.post(url, json=payload, headers=headers, timeout=12)
+        if resp.status_code != 200:
+            return pd.DataFrame()
+        items = resp.json().get("data", [])
+        if not items:
+            return pd.DataFrame()
+
+        rows = []
+        for item in items:
+            raw_sym = str(item.get("s", ""))
+            if not _is_valid_equity(raw_sym):
+                continue
+            d = item.get("d", [])
+            if len(d) < 13 or d[1] is None:
+                continue
+
+            sym = str(d[0] or raw_sym.replace("BIST:", "")).strip().upper()
+            close = float(d[1])
+            change = float(d[2]) if d[2] is not None else 0.0
+            vol = float(d[3]) if d[3] is not None else 0.0
+            tl_vol = float(d[4]) if d[4] is not None else (close * vol)
+            rsi = float(d[5]) if d[5] is not None else np.nan
+            adx = float(d[6]) if d[6] is not None else np.nan
+            sma50 = float(d[7]) if d[7] is not None else np.nan
+            sma200 = float(d[8]) if d[8] is not None else np.nan
+            high20 = float(d[9]) if d[9] is not None else np.nan
+            low20 = float(d[10]) if d[10] is not None else np.nan
+            macd_v = float(d[11]) if d[11] is not None else np.nan
+            macd_s = float(d[12]) if d[12] is not None else np.nan
+
+            if close <= 0:
+                continue
+
+            # Teknik Skor ve R/R Hesabı
+            score = 50.0
+            if np.isfinite(sma50) and close > sma50:
+                score += 12
+            if np.isfinite(sma200) and close > sma200:
+                score += 8
+            if np.isfinite(macd_v) and np.isfinite(macd_s) and macd_v > macd_s:
+                score += 8
+            if np.isfinite(adx):
+                score += 10 if adx >= 25 else (6 if adx >= 20 else -5)
+            if np.isfinite(rsi):
+                score += 10 if 45 <= rsi <= 68 else (-12 if rsi > 72 else 0)
+            if tl_vol < 25_000_000:
+                score -= 20
+
+            score = float(np.clip(score, 0, 100))
+
+            # Destek / Stop / Hedef / R-R
+            support = low20 if (np.isfinite(low20) and low20 < close) else close * 0.93
+            stop_loss = max(support * 0.985, close * 0.90)
+            target = high20 if (np.isfinite(high20) and high20 > close) else close * 1.12
+            rr = (target - close) / max(close - stop_loss, 0.01)
+
+            # Karar Etiketi
+            if tl_vol < 25_000_000:
+                durum = "⚠️ Sığ Tahta"
+            elif (
+                np.isfinite(sma50) and close > sma50
+                and np.isfinite(adx) and adx >= 20
+                and np.isfinite(rsi) and 45 <= rsi <= 68
+                and rr >= 1.50
+                and score >= 72
+            ):
+                durum = "🟢 AL ADAYI"
+            elif np.isfinite(sma50) and close < sma50 and np.isfinite(rsi) and rsi < 42:
+                durum = "🔴 ZAYIF / SAT"
+            else:
+                durum = "🟡 İZLE"
+
+            rows.append({
+                "Sembol": sym,
+                "Fiyat (₺)": round(close, 2),
+                "Fark %": round(change, 2),
+                "Hacim (M₺)": round(tl_vol / 1_000_000, 1),
+                "RSI": round(rsi, 1) if np.isfinite(rsi) else np.nan,
+                "ADX": round(adx, 1) if np.isfinite(adx) else np.nan,
+                "MA50": round(sma50, 2) if np.isfinite(sma50) else np.nan,
+                "Stop (₺)": round(stop_loss, 2),
+                "Hedef (₺)": round(target, 2),
+                "R/R": round(rr, 2),
+                "Skor": int(round(score)),
+                "Durum": durum,
+            })
+
+        return pd.DataFrame(rows)
     except Exception:
-        return True
+        return pd.DataFrame()
 
-def get_isyatirim_all_prices() -> dict:
-    prices = {}
-    try:
-        url = "https://www.isyatirim.com.tr/tr-tr/analiz/hisse/Sayfalar/default.aspx"
-        headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)"}
-        resp = requests.get(url, headers=headers, timeout=8)
-        if resp.status_code == 200:
-            tables = pd.read_html(StringIO(resp.text))
-            if tables:
-                df_p = tables[0]
-                df_p.columns = [str(c).strip() for c in df_p.columns]
-                fiyat_kol = "Son (TL)" if "Son (TL)" in df_p.columns else "Son"
-                for _, row in df_p.iterrows():
-                    kod = str(row.iloc[0]).strip().upper().replace(".IS", "")
-                    if not kod.isalnum() or len(kod) < 3 or len(kod) > 6:
-                        continue
-                    raw_val = str(row[fiyat_kol]) if fiyat_kol in df_p.columns else str(row.iloc[1])
-                    raw_val = raw_val.replace(".", "").replace(",", ".").strip()
-                    try:
-                        val = float(raw_val)
-                        if val > 0:
-                            prices[kod] = val
-                    except ValueError:
-                        pass
-    except Exception:
-        pass
-    return prices
 
-def get_all_bist_symbols(live_prices: dict) -> list:
-    symbols = set(live_prices.keys())
-    csv_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bist_hisseler.csv")
-    if os.path.isfile(csv_path):
-        try:
-            df_csv = pd.read_csv(csv_path)
-            for col in df_csv.columns:
-                for val in df_csv[col].dropna():
-                    kod = str(val).strip().upper().replace(".IS", "")
-                    if kod.isalnum() and 3 <= len(kod) <= 6:
-                        symbols.add(kod)
-                break
-        except Exception:
-            pass
-    return sorted(list(symbols)) if symbols else DEFAULT_BIST30
-
-def scan_single_stock(symbol: str, live_price: float | None, bist_bullish: bool, min_hacim_tl: float = 25_000_000) -> dict | None:
-    yf_sym = f"{symbol}.IS" if not symbol.endswith(".IS") else symbol
-    try:
-        df = yf.download(yf_sym, period="4mo", interval="1d", auto_adjust=True, progress=False, threads=False)
-        df = _clean_df(df)
-        if df is None or len(df) < 35:
-            return None
-
-        if live_price and live_price > 0:
-            idx = df.index[-1]
-            df.loc[idx, "close"] = live_price
-            df.loc[idx, "high"] = max(float(df.loc[idx, "high"]), live_price)
-            df.loc[idx, "low"] = min(float(df.loc[idx, "low"]), live_price)
-
-        close_ser = df["close"]
-        high_ser = df["high"]
-        low_ser = df["low"]
-        vol_ser = df["volume"]
-
-        close = float(close_ser.iloc[-1])
-        avg_vol_20 = float(vol_ser.rolling(20, min_periods=1).mean().iloc[-1])
-        avg_turnover = avg_vol_20 * close
-
-        if avg_turnover < min_hacim_tl:
-            return None
-
-        prev_close = float(close_ser.iloc[-2])
-        change_pct = ((close - prev_close) / prev_close) * 100 if prev_close > 0 else 0.0
-
-        rsi = float(ta.momentum.RSIIndicator(close_ser, window=14, fillna=True).rsi().iloc[-1])
-        adx = float(ta.trend.ADXIndicator(high=high_ser, low=low_ser, close=close_ser, window=14, fillna=True).adx().iloc[-1])
-        atr = float(ta.volatility.AverageTrueRange(high=high_ser, low=low_ser, close=close_ser, window=14, fillna=True).average_true_range().iloc[-1])
-        ma50 = float(close_ser.rolling(50, min_periods=1).mean().iloc[-1])
-
-        bar_range = np.maximum((high_ser - low_ser).values, 1e-6)
-        clv = (((close_ser - low_ser) - (high_ser - close_ser)).values) / bar_range
-        signed_vol = clv * vol_ser.values
-        recent_vol = float(np.sum(vol_ser.values[-10:])) + 1e-9
-        flow_index = float(np.tanh((np.sum(signed_vol[-10:]) / recent_vol) * 2.0))
-
-        vol_ratio = float(vol_ser.iloc[-1]) / max(avg_vol_20, 1.0)
-
-        # Hizalı Stop-Loss ve Hedef (main.py ile birebir aynı)
-        raw_support_20 = float(low_ser.tail(20).min())
-        raw_resist_20 = float(high_ser.tail(20).max())
-        safe_atr = atr if atr > 0 else close * 0.025
-        stop_loss = max(close - 1.8 * safe_atr, raw_support_20 * 0.985)
-        if stop_loss >= close * 0.98:
-            stop_loss = close - 1.5 * safe_atr
-        take_profit = max(raw_resist_20, close + 1.5 * (close - stop_loss))
-        rr = float(np.clip((take_profit - close) / max(close - stop_loss, 0.01), 0.1, 5.0))
-
-        score = 50.0
-        if close > ma50:
-            score += 10
-        if adx >= 25:
-            score += 10
-        elif adx >= 20:
-            score += 5
-        if 45 <= rsi <= 68:
-            score += 8
-        elif rsi > 70:
-            score -= 12
-        score += flow_index * 18
-        if vol_ratio >= 1.15 and change_pct > 0:
-            score += 8
-        if not bist_bullish:
-            score -= 8
-
-        score = float(np.clip(score, 0, 100))
-
-        if score >= 80:
-            grade = "A+"
-        elif score >= 70:
-            grade = "A"
-        elif score >= 58:
-            grade = "B"
-        elif score >= 48:
-            grade = "C"
-        else:
-            grade = "D"
-
-        # 4 Aşamalı Kesin Güvenlik Kapısı
-        kapilar_tamam = (
-            bist_bullish and
-            adx >= 20 and
-            40 <= rsi <= 68 and
-            vol_ratio >= 1.10 and
-            rr >= 1.50
-        )
-
-        if score < 48 or (close < ma50 and flow_index < -0.15):
-            signal = "🔴 SAT / UZAK DUR"
-        elif kapilar_tamam and score >= 78:
-            signal = "🚀 GÜÇLÜ AL"
-        elif kapilar_tamam and score >= 68:
-            signal = "🟢 AL"
-        else:
-            signal = "🟡 BEKLE / İZLE"
-
-        return {
-            "Hisse": symbol,
-            "Fiyat": round(close, 2),
-            "Değişim %": round(change_pct, 2),
-            "Sinyal": signal,
-            "Skor": round(score, 0),
-            "Karne": grade,
-            "RSI": round(rsi, 1),
-            "ADX": round(adx, 1),
-            "Hacim X": round(vol_ratio, 2),
-            "Stop": round(stop_loss, 2),
-            "Hedef": round(take_profit, 2),
-            "R/R": round(rr, 2)
-        }
-    except Exception:
-        return None
-
-def render_mega_radar():
-    st.markdown("""
-        <style>
-        input, textarea, select { font-size: 16px !important; }
-        .radar-card {
-            background-color: #181C24;
-            border: 1px solid #262C3A;
-            border-radius: 10px;
-            padding: 12px;
-            margin-bottom: 10px;
-        }
-        </style>
-    """, unsafe_allow_html=True)
-
-    st.markdown("### 📡 Mega Radar (4/4 Güvenlik Kapılı Tarayıcı)")
-
-    liste_secimi = st.radio(
-        "Tarama Kapsamı:",
-        ["Tüm BIST (550+ Hisse)", "BIST 30", "Özel Liste"],
-        horizontal=True
+def render_mega_radar() -> None:
+    st.markdown("#### 📡 BIST Mega Radar (Tek Seferde Tüm BIST Taraması)")
+    st.caption(
+        "TradingView BIST Scanner API üzerinden tüm pay piyasası (~600 hisse) "
+        "tek istekte taranır. BYF ve sertifikalar otomatik filtrelenir."
     )
-
-    ozel_input = ""
-    if liste_secimi == "Özel Liste":
-        ozel_input = st.text_input(
-            "Hisse Kodlarını Virgülle Yazın:",
-            value="THYAO, ASELS, MIATK, TUPRS, KCHOL, BIMAS, EREGL, SASA"
-        )
 
     col_f1, col_f2 = st.columns(2)
     with col_f1:
-        sadece_al = st.checkbox("Sadece Onaylı AL", value=True)
+        only_candidates = st.checkbox("Sadece AL Adayları", value=True)
+        min_liq = st.number_input("Min. Hacim (Milyon ₺)", min_value=0, value=25, step=5)
     with col_f2:
-        hacim_patlamasi = st.checkbox("Hacim Artışı (>1.2x)", value=False)
+        min_adx = st.number_input("Min. ADX Trend", min_value=0, value=20, step=2)
+        min_rr = st.number_input("Min. R/R Oranı", min_value=0.0, value=1.5, step=0.1)
 
-    min_hacim_m = st.slider("Minimum Günlük İşlem Hacmi (Milyon ₺):", min_value=5, max_value=250, value=30, step=5)
+    if st.button("🚀 Tüm BIST'i Şimdi Tara", key="btn_mega_scan"):
+        st.cache_data.clear()
 
-    if st.button("🚀 Taramayı Başlat", use_container_width=True):
-        live_prices = get_isyatirim_all_prices()
-        bist_bullish = get_bist100_bullish()
+    with st.spinner("BIST tüm hisseler taranıyor..."):
+        df = scan_all_bist_tradingview(bust=st.session_state.get("bust_counter", 0))
 
-        if liste_secimi == "Tüm BIST (550+ Hisse)":
-            taranacak_liste = get_all_bist_symbols(live_prices)
-        elif liste_secimi == "Özel Liste":
-            taranacak_liste = [k.strip().upper().replace(".IS", "") for k in ozel_input.split(",") if k.strip()]
-        else:
-            taranacak_liste = DEFAULT_BIST30
+    if df.empty:
+        st.error("BIST tarama verisi şu anda alınamadı. Lütfen birkaç saniye sonra tekrar deneyin.")
+        return
 
-        if not taranacak_liste:
-            st.warning("Taranacak hisse bulunamadı.")
-            return
+    filtered = df[df["Hacim (M₺)"] >= min_liq].copy()
+    if only_candidates:
+        filtered = filtered[
+            (filtered["ADX"] >= min_adx)
+            & (filtered["RSI"].between(45, 68))
+            & (filtered["R/R"] >= min_rr)
+            & (filtered["Fiyat (₺)"] > filtered["MA50"])
+        ]
 
-        sonuclar = []
-        toplam = len(taranacak_liste)
-        progress_bar = st.progress(0)
-        status_text = st.empty()
-        status_text.caption(f"⚡ **{toplam}** hisse 10 paralel koldan taranıyor...")
+    filtered = filtered.sort_values(by=["Skor", "Hacim (M₺)"], ascending=[False, False])
 
-        tamamlanan = 0
-        with ThreadPoolExecutor(max_workers=10) as executor:
-            futures = {
-                executor.submit(
-                    scan_single_stock,
-                    hisse,
-                    live_prices.get(hisse),
-                    bist_bullish,
-                    float(min_hacim_m * 1_000_000)
-                ): hisse for hisse in taranacak_liste
-            }
-            for future in as_completed(futures):
-                tamamlanan += 1
-                res = future.result()
-                if res:
-                    sonuclar.append(res)
-                if tamamlanan % 5 == 0 or tamamlanan == toplam:
-                    progress_bar.progress(tamamlanan / toplam)
-                    status_text.caption(f"🔎 Taranıyor: **{tamamlanan}/{toplam}** hisse tamamlandı...")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Taranan Hisse", len(df))
+    c2.metric("Filtreye Uyan", len(filtered))
+    c3.metric("AL Adayı", int((df["Durum"] == "🟢 AL ADAYI").sum()))
 
-        progress_bar.empty()
-        status_text.empty()
-
-        if not sonuclar:
-            st.warning("Belirlediğiniz hacim ve teknik kriterlere uyan hisse bulunamadı.")
-            return
-
-        df_res = pd.DataFrame(sonuclar).sort_values(by="Skor", ascending=False)
-
-        if sadece_al:
-            df_res = df_res[df_res["Sinyal"].str.contains("AL")]
-        if hacim_patlamasi:
-            df_res = df_res[df_res["Hacim X"] >= 1.2]
-
-        st.success(f"✅ **{toplam}** hisse tarandı! Kriterlere uyan **{len(df_res)}** hisse bulundu.")
-
-        if not bist_bullish:
-            st.warning("⚠️ BIST 100 endeksi 50 günlük ortalamasının altında olduğu için güvenlik kilidi aktif (AL sinyalleri kapalı).")
-
-        for _, row in df_res.head(40).iterrows():
-            sinyal = row["Sinyal"]
-            border_c = "#00E676" if "AL" in sinyal else ("#FF5252" if "SAT" in sinyal else "#FFB300")
-            degisim_c = "#00E676" if row["Değişim %"] >= 0 else "#FF5252"
-            isaret = "+" if row["Değişim %"] >= 0 else ""
-
-            st.markdown(f"""
-            <div class="radar-card" style="border-left: 4px solid {border_c};">
-                <div style="display:flex; justify-content:space-between; align-items:center;">
-                    <div>
-                        <span style="font-size:17px; font-weight:900; color:#FFF;">{row['Hisse']}</span>
-                        <span style="font-size:11px; background:#262C3A; color:#80CBC4; padding:2px 6px; border-radius:5px; margin-left:6px;">Karne: {row['Karne']} ({int(row['Skor'])})</span>
-                    </div>
-                    <div style="text-align:right;">
-                        <span style="font-size:16px; font-weight:800; color:#FFF;">{row['Fiyat']:.2f} ₺</span>
-                        <span style="font-size:12px; font-weight:700; color:{degisim_c}; margin-left:4px;">{isaret}{row['Değişim %']:.2f}%</span>
-                    </div>
-                </div>
-                <div style="display:flex; justify-content:space-between; font-size:12px; color:#B0BEC5; margin-top:8px;">
-                    <span><b>Sinyal:</b> <span style="color:{border_c}; font-weight:700;">{sinyal}</span></span>
-                    <span><b>ADX:</b> {row['ADX']:.1f}</span>
-                    <span><b>RSI:</b> {row['RSI']:.1f}</span>
-                </div>
-                <div style="display:flex; justify-content:space-between; font-size:11px; color:#90A4AE; margin-top:6px; padding-top:6px; border-top:1px dashed #2C3344;">
-                    <span>🛑 Stop: <b style="color:#FF8A80;">{row['Stop']:.2f} ₺</b></span>
-                    <span>🎯 Hedef: <b style="color:#B9F6CA;">{row['Hedef']:.2f} ₺</b></span>
-                    <span>⚖️ R/R: <b>{row['R/R']:.2f}</b></span>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
-
-if __name__ == "__main__":
-    st.set_page_config(page_title="Mega Radar", layout="centered")
-    render_mega_radar()
+    if filtered.empty:
+        st.info("Seçili sıkı kriterlere uyan hisse bulunamadı. Filtreleri gevşeterek tekrar deneyebilirsiniz.")
+    else:
+        st.dataframe(
+            filtered,
+            use_container_width=True,
+            hide_index=True,
+            height=460,
+        )
