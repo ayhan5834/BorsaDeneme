@@ -300,33 +300,28 @@ def get_yahoo_intraday(
 
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
 def get_isyatirim_history(
     symbol: str,
     bust: int = 0,
 ) -> pd.DataFrame | None:
-    """
-    İş Yatırım'ın tarihsel günlük verisini alır.
-    Bu kaynak Yahoo'nun geride kalabildiği günlerde son kapanışı
-    ve OHLC barını tamamlamak için öncelikli kullanılır.
-    """
+    """İş Yatırım tarihsel verisini alır; kapanış verisini OHLC'den bağımsız tutar."""
     _ = bust
     try:
         today = get_tr_now().date()
         start_date = today - dt.timedelta(days=420)
-
         start_text = start_date.strftime("%d-%m-%Y")
         end_text = today.strftime("%d-%m-%Y")
+        clean_symbol = _clean_symbol(symbol)
 
         url = (
             "https://www.isyatirim.com.tr/"
             "_layouts/15/Isyatirim.Website/Common/Data.aspx/HisseTekil"
         )
-
         response = requests.get(
             url,
             params={
-                "hisse": _clean_symbol(symbol),
+                "hisse": clean_symbol,
                 "startdate": start_text,
                 "enddate": end_text + ".json",
             },
@@ -335,97 +330,75 @@ def get_isyatirim_history(
                 "Accept": "application/json, text/plain, */*",
                 "Cache-Control": "no-cache",
             },
-            timeout=12,
+            timeout=15,
         )
         response.raise_for_status()
-
         payload = response.json()
         records = payload.get("value", []) if isinstance(payload, dict) else []
         if not records:
+            logging.warning("İş Yatırım boş veri döndürdü: %s", clean_symbol)
             return None
 
         raw = pd.DataFrame(records)
-        if raw.empty:
+        upper_lookup = {str(col).strip().upper(): col for col in raw.columns}
+
+        def find_column(*names):
+            for name in names:
+                if name.upper() in upper_lookup:
+                    return upper_lookup[name.upper()]
             return None
 
-        # İş Yatırım alan isimlerini olası yazım varyasyonlarıyla eşleştir.
-        aliases = {
-            "Date": ("HGDG_TARIH", "TARIH", "DATE"),
+        date_col = find_column("HGDG_TARIH", "TARIH", "DATE")
+        close_col = find_column("HGDG_KAPANIS", "KAPANIS", "CLOSE")
+        if date_col is None or close_col is None:
+            logging.error(
+                "İş Yatırım alanları beklenenden farklı. Hisse=%s Alanlar=%s",
+                clean_symbol, list(raw.columns)
+            )
+            return None
+
+        data = pd.DataFrame({
+            "Date": raw[date_col],
+            "Close": raw[close_col],
+        })
+        # OHLC alanları varsa ekle; yoksa kapanış verisini kaybetme.
+        optional_columns = {
             "Open": ("HGDG_ACILIS", "ACILIS", "OPEN"),
             "High": ("HGDG_YUKSEK", "YUKSEK", "HIGH"),
             "Low": ("HGDG_DUSUK", "DUSUK", "LOW"),
-            "Close": ("HGDG_KAPANIS", "KAPANIS", "CLOSE"),
             "Volume": ("HGDG_HACIM", "HACIM", "VOLUME"),
         }
+        for target, aliases in optional_columns.items():
+            source_col = find_column(*aliases)
+            if source_col is not None:
+                data[target] = raw[source_col]
 
-        upper_lookup = {str(col).upper(): col for col in raw.columns}
-        mapped = {}
-
-        for target, candidates in aliases.items():
-            found = next(
-                (
-                    upper_lookup[name]
-                    for name in candidates
-                    if name in upper_lookup
-                ),
-                None,
-            )
-            if found is not None:
-                mapped[target] = raw[found]
-
-        if "Date" not in mapped or "Close" not in mapped:
-            logging.warning(
-                "İş Yatırım tarihsel verisinde tarih/kapanış alanı bulunamadı. Alanlar: %s",
-                list(raw.columns),
-            )
-            return None
-
-        data = pd.DataFrame(mapped)
         data["Date"] = pd.to_datetime(
-            data["Date"],
-            errors="coerce",
-            dayfirst=True,
+            data["Date"], errors="coerce", dayfirst=True
         )
-
-        for col in ("Open", "High", "Low", "Close", "Volume"):
-            if col in data.columns:
+        for col in data.columns:
+            if col != "Date":
                 data[col] = data[col].map(parse_turkish_number)
 
-        data = data.dropna(subset=["Date", "Close"]).copy()
+        data = data.dropna(subset=["Date", "Close"])
         data = data[data["Close"] > 0]
-
         if data.empty:
             return None
 
         data = data.set_index("Date").sort_index()
         data.index = pd.DatetimeIndex(data.index).tz_localize(None)
-
-        # Teknik göstergeler için OHLC şarttır. Kaynak bu alanları
-        # döndürmediyse sentetik mum üretmek yerine Yahoo'ya dön.
-        required = ["Open", "High", "Low", "Close"]
-        if not all(col in data.columns for col in required):
-            return None
-
-        if "Volume" not in data.columns:
-            data["Volume"] = np.nan
-
-        data["Volume"] = pd.to_numeric(
-            data["Volume"], errors="coerce"
-        ).fillna(0)
-
-        data = data[["Open", "High", "Low", "Close", "Volume"]]
-        data = data.dropna(subset=["Open", "High", "Low", "Close"])
-
-        if data.empty:
-            return None
-
-        data.attrs["source"] = "İş Yatırım tarihsel veri"
+        data = data[~data.index.duplicated(keep="last")]
+        data.attrs["source"] = "İş Yatırım"
+        data.attrs["columns_received"] = list(raw.columns)
+        logging.info(
+            "İş Yatırım verisi OK: %s | son tarih=%s | kapanış=%.4f | alanlar=%s",
+            clean_symbol, data.index[-1].strftime("%d.%m.%Y"),
+            float(data["Close"].iloc[-1]), list(raw.columns)
+        )
         return data
 
     except Exception:
-        logging.exception(
-            "İş Yatırım tarihsel veri alınamadı: %s", symbol
-        )
+        logging.exception("İş Yatırım tarihsel veri alınamadı: %s", symbol)
         return None
 
 
@@ -434,46 +407,18 @@ def get_yahoo_daily_fallback(
     symbol: str,
     bust: int = 0,
 ) -> pd.DataFrame | None:
-    """Son günlük mumları getirir."""
-    _ = bust
-
-    # Önce İş Yatırım tarihsel kapanışını dene.
-    isyatirim_data = get_isyatirim_history(symbol, bust)
-    if isyatirim_data is not None and not isyatirim_data.empty:
-        recent = isyatirim_data.tail(10).copy()
-        recent.attrs["source"] = "İş Yatırım tarihsel veri"
-        return recent
-
-    # İş Yatırım erişilemezse Yahoo yedeği.
-    try:
-        raw = yf.download(
-            symbol,
-            period="10d",
-            interval="1d",
-            auto_adjust=False,
-            progress=False,
-            threads=False,
-        )
-
-        data = normalize_ohlcv(raw)
-        if data is None or data.empty:
-            return None
-
-        data = data.dropna(subset=["Close"]).copy()
-        data = data[data["Close"] > 0]
-
-        if data.empty:
-            return None
-
-        data = data.sort_index()
-        data.attrs["source"] = "Yahoo Finance"
-        return data
-
-    except Exception:
-        logging.exception(
-            "Yahoo günlük veri alınamadı: %s", symbol
+    """Son kapanış için yalnızca İş Yatırım kullanır; eski Yahoo verisine düşmez."""
+    data = get_isyatirim_history(symbol, bust)
+    if data is None or data.empty:
+        logging.error(
+            "GÜNCEL KAPANIŞ BULUNAMADI: %s. Yahoo'dan eski tarihli fiyat alınmadı.",
+            _clean_symbol(symbol),
         )
         return None
+
+    result = data.tail(10).copy()
+    result.attrs["source"] = "İş Yatırım"
+    return result
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -489,6 +434,7 @@ def get_historical_data(
         if (
             isyatirim_data is not None
             and len(isyatirim_data) >= 60
+            and all(c in isyatirim_data.columns for c in ("Open", "High", "Low", "Close"))
         ):
             return isyatirim_data.sort_index()
 
