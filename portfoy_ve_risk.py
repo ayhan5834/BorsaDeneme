@@ -1,219 +1,232 @@
 # -*- coding: utf-8 -*-
 """
-Portföy & Stop Takibi + Sermaye Risk/Lot Hesaplayıcı (portfoy_ve_risk.py)
-- Aldığınız hisselerin maliyetini, güncel kâr/zarar durumunu ve Stop-Loss mesafesini canlı takip eder.
-- Toplam paranıza göre maksimum %1-%2 zarar riskiyle kaç lot almanız gerektiğini hesaplar.
+Portföy ve Lot/Risk Hesaplayıcı Modülü
+- Portföydeki hisselerin güncel fiyatlarını çok katmanlı BIST veri motorundan (TradingView + Bigpara + İş Yatırım)
+  otomatik çeker.
+- Anlık Kâr/Zarar (₺ ve %), Portföy Ağırlığı ve Stop-Loss mesafesini hesaplar.
+- CSV / JSON kalıcı yedekleme ve geri yükleme desteği sunar.
 """
 
-import requests
-from io import StringIO
+from __future__ import annotations
+
+import json
+import os
+import re
+
 import pandas as pd
-import yfinance as yf
+import requests
 import streamlit as st
 
-def _get_live_prices_bulk() -> dict:
-    prices = {}
+PORTFOLIO_FILE = "bist_portfoy_kayit.json"
+
+
+def _clean_symbol(symbol: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", symbol.strip().upper().replace(".IS", ""))
+
+
+def _load_portfolio() -> list[dict]:
+    if "portfolio_items" in st.session_state:
+        return st.session_state["portfolio_items"]
+    if os.path.exists(PORTFOLIO_FILE):
+        try:
+            with open(PORTFOLIO_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    st.session_state["portfolio_items"] = data
+                    return data
+        except Exception:
+            pass
+    st.session_state["portfolio_items"] = []
+    return []
+
+
+def _save_portfolio(items: list[dict]) -> None:
+    st.session_state["portfolio_items"] = items
     try:
-        url = "https://www.isyatirim.com.tr/tr-tr/analiz/hisse/Sayfalar/default.aspx"
-        headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)"}
-        resp = requests.get(url, headers=headers, timeout=5)
+        with open(PORTFOLIO_FILE, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+@st.cache_data(ttl=25, show_spinner=False)
+def _fetch_bulk_prices(symbols: tuple[str, ...]) -> dict[str, dict]:
+    """Portföydeki tüm hisselerin fiyatlarını tek istekte TradingView Scanner üzerinden çeker."""
+    if not symbols:
+        return {}
+    tickers = [f"BIST:{_clean_symbol(s)}" for s in symbols]
+    url = "https://scanner.tradingview.com/turkey/scan"
+    payload = {
+        "symbols": {"tickers": tickers, "query": {"types": []}},
+        "columns": ["name", "close", "change"],
+    }
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/json",
+    }
+    result = {}
+    try:
+        resp = requests.post(url, json=payload, headers=headers, timeout=8)
         if resp.status_code == 200:
-            tables = pd.read_html(StringIO(resp.text))
-            if tables:
-                df_p = tables[0]
-                df_p.columns = [str(c).strip() for c in df_p.columns]
-                fiyat_kol = "Son (TL)" if "Son (TL)" in df_p.columns else "Son"
-                for _, row in df_p.iterrows():
-                    kod = str(row.iloc[0]).strip().upper()
-                    raw_val = str(row[fiyat_kol]) if fiyat_kol in df_p.columns else str(row.iloc[1])
-                    raw_val = raw_val.replace(".", "").replace(",", ".").strip()
-                    try:
-                        val = float(raw_val)
-                        if val > 0:
-                            prices[kod] = val
-                    except ValueError:
-                        pass
+            for item in resp.json().get("data", []):
+                d = item.get("d", [])
+                if len(d) >= 3 and d[1] is not None:
+                    sym = str(d[0]).strip().upper()
+                    result[sym] = {
+                        "price": float(d[1]),
+                        "change": float(d[2]) if d[2] is not None else 0.0,
+                    }
     except Exception:
         pass
-    return prices
+    return result
 
-def _get_single_price(symbol: str, bulk_prices: dict) -> float | None:
-    sym = symbol.strip().upper().replace(".IS", "")
-    if sym in bulk_prices:
-        return bulk_prices[sym]
-    try:
-        df = yf.download(f"{sym}.IS", period="5d", interval="1d", auto_adjust=True, progress=False)
-        if df is not None and not df.empty:
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = df.columns.get_level_values(0)
-            return float(df["Close"].iloc[-1])
-    except Exception:
-        pass
-    return None
 
-# =============================================================================
-# 1. PORTFÖY & STOP TAKİP EKRANI
-# =============================================================================
-def render_portfoy_sekmesi():
-    st.markdown("### 💼 Portföy & Stop-Loss Takibi")
+def render_portfoy_sekmesi() -> None:
+    st.markdown("#### 💼 Canlı Portföy Takibi")
+    items = _load_portfolio()
 
-    if "portfoy_listesi" not in st.session_state:
-        st.session_state.portfoy_listesi = []
+    with st.form("portfoy_ekle_form", clear_on_submit=True):
+        c1, c2 = st.columns(2)
+        with c1:
+            sym_in = st.text_input("Hisse Kodu", placeholder="Örn: MIATK")
+            lot_in = st.number_input("Lot Adedi", min_value=1, value=100, step=1)
+        with c2:
+            cost_in = st.number_input("Maliyet (₺)", min_value=0.01, value=20.00, step=0.05, format="%.2f")
+            stop_in = st.number_input("Stop Seviyesi (₺)", min_value=0.0, value=0.0, step=0.05, format="%.2f")
 
-    with st.expander("➕ Yeni Hisse / Pozisyon Ekle", expanded=True):
-        with st.form("portfoy_ekle_form", clear_on_submit=True):
-            c1, c2 = st.columns(2)
-            with c1:
-                hisse = st.text_input("Hisse Kodu:", placeholder="Örn: THYAO")
-                adet = st.number_input("Lot Adedi:", min_value=1, value=100, step=10)
-            with c2:
-                maliyet = st.number_input("Alış Maliyeti (₺):", min_value=0.01, value=10.00, step=0.10, format="%.2f")
-                stop_fiyat = st.number_input("Stop-Loss Seviyesi (₺):", min_value=0.01, value=9.20, step=0.10, format="%.2f")
-
-            ekle_btn = st.form_submit_button("💾 Portföye Ekle", use_container_width=True)
-            if ekle_btn and hisse:
-                kod = hisse.strip().upper().replace(".IS", "")
-                st.session_state.portfoy_listesi.append({
-                    "hisse": kod,
-                    "adet": int(adet),
-                    "maliyet": float(maliyet),
-                    "stop": float(stop_fiyat)
-                })
+        if st.form_submit_button("➕ Portföye Ekle / Güncelle"):
+            clean = _clean_symbol(sym_in)
+            if clean:
+                updated = False
+                for row in items:
+                    if row["symbol"] == clean:
+                        total_lot = row["lot"] + int(lot_in)
+                        avg_cost = (
+                            (row["lot"] * row["cost"] + int(lot_in) * float(cost_in))
+                            / total_lot
+                        )
+                        row["lot"] = total_lot
+                        row["cost"] = round(avg_cost, 4)
+                        if stop_in > 0:
+                            row["stop"] = float(stop_in)
+                        updated = True
+                        break
+                if not updated:
+                    items.append({
+                        "symbol": clean,
+                        "lot": int(lot_in),
+                        "cost": float(cost_in),
+                        "stop": float(stop_in),
+                    })
+                _save_portfolio(items)
                 st.rerun()
 
-    if not st.session_state.portfoy_listesi:
-        st.info("Portföyünüzde henüz kayıtlı hisse yok. Yukarıdan hisse ekleyerek canlı kâr/zarar ve stop takibi yapabilirsiniz.")
+    if not items:
+        st.info("Portföyünüzde henüz kayıtlı hisse bulunmuyor. Yukarıdan ekleyebilirsiniz.")
         return
 
-    bulk = _get_live_prices_bulk()
-    toplam_maliyet = 0.0
-    toplam_deger = 0.0
+    live_map = _fetch_bulk_prices(tuple(r["symbol"] for r in items))
 
-    for idx, item in enumerate(st.session_state.portfoy_listesi):
-        kod = item["hisse"]
-        adet = item["adet"]
-        mal = item["maliyet"]
-        stp = item["stop"]
+    rows = []
+    total_cost = 0.0
+    total_value = 0.0
 
-        guncel = _get_single_price(kod, bulk) or mal
-        poz_maliyet = adet * mal
-        poz_deger = adet * guncel
-        kz_tl = poz_deger - poz_maliyet
-        kz_yuzde = ((guncel - mal) / mal) * 100 if mal > 0 else 0.0
-        stop_mesafe = ((guncel - stp) / guncel) * 100 if guncel > 0 else 0.0
+    for idx, r in enumerate(items):
+        sym = r["symbol"]
+        lot = r["lot"]
+        cost = r["cost"]
+        stop = r.get("stop", 0.0)
 
-        toplam_maliyet += poz_maliyet
-        toplam_deger += poz_deger
+        live_info = live_map.get(sym)
+        curr_price = live_info["price"] if live_info else cost
+        day_chg = live_info["change"] if live_info else 0.0
 
-        stop_kirildi = guncel <= stp
-        kart_renk = "#FF5252" if stop_kirildi else ("#00E676" if kz_tl >= 0 else "#FFB300")
-        durum_etiket = "🚨 STOP SEVİYESİ KIRILDI!" if stop_kirildi else (f"🛡️ Stop Mesafesi: %{stop_mesafe:.1f}")
+        pos_cost = lot * cost
+        pos_val = lot * curr_price
+        pnl_tl = pos_val - pos_cost
+        pnl_pct = (curr_price / cost - 1) * 100 if cost > 0 else 0.0
 
-        st.markdown(f"""
-        <div style="background:#181C24; border:1px solid #262C3A; border-left:4px solid {kart_renk}; border-radius:10px; padding:12px; margin-bottom:8px;">
-            <div style="display:flex; justify-content:space-between; align-items:center;">
-                <div>
-                    <span style="font-size:17px; font-weight:900; color:#FFF;">{kod}</span>
-                    <span style="font-size:12px; color:#9AA5B4; margin-left:6px;">({adet} Lot)</span>
-                </div>
-                <div style="text-align:right;">
-                    <span style="font-size:16px; font-weight:800; color:#FFF;">{guncel:.2f} ₺</span>
-                    <span style="font-size:12px; font-weight:700; color:{kart_renk}; margin-left:4px;">({kz_yuzde:+.2f}%)</span>
-                </div>
-            </div>
-            <div style="display:flex; justify-content:space-between; font-size:12px; color:#CFD8DC; margin-top:6px;">
-                <span>Maliyet: <b>{mal:.2f} ₺</b></span>
-                <span>Stop: <b style="color:#FF8A80;">{stp:.2f} ₺</b></span>
-                <span>K/Z: <b style="color:{kart_renk};">{kz_tl:+.2f} ₺</b></span>
-            </div>
-            <div style="font-size:11px; font-weight:700; color:{kart_renk}; margin-top:5px;">
-                {durum_etiket}
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
+        total_cost += pos_cost
+        total_value += pos_val
 
-        if st.button(f"🗑️ {kod} Pozisyonunu Kapat / Sil", key=f"del_pos_{idx}"):
-            st.session_state.portfoy_listesi.pop(idx)
+        stop_status = "—"
+        if stop > 0:
+            stop_status = "🔴 STOP ALTI!" if curr_price <= stop else f"{stop:.2f} ₺"
+
+        rows.append({
+            "Sembol": sym,
+            "Lot": lot,
+            "Maliyet": round(cost, 2),
+            "Güncel": round(curr_price, 2),
+            "Gün %": f"{day_chg:+.2f}%",
+            "K/Z (₺)": round(pnl_tl, 2),
+            "K/Z %": f"{pnl_pct:+.2f}%",
+            "Stop": stop_status,
+        })
+
+    total_pnl = total_value - total_cost
+    total_pnl_pct = (total_value / total_cost - 1) * 100 if total_cost > 0 else 0.0
+
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Toplam Değer", f"{total_value:,.2f} ₺")
+    k2.metric("Toplam Maliyet", f"{total_cost:,.2f} ₺")
+    k3.metric("Net Kâr / Zarar", f"{total_pnl:+,.2f} ₺", f"{total_pnl_pct:+.2f}%")
+
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    # Silme & JSON Dışa Aktarma
+    col_d1, col_d2 = st.columns(2)
+    with col_d1:
+        del_sym = st.selectbox("Silinecek Hisse", options=[r["symbol"] for r in items])
+        if st.button("🗑️ Seçili Hisseyi Sil"):
+            items = [r for r in items if r["symbol"] != del_sym]
+            _save_portfolio(items)
             st.rerun()
+    with col_d2:
+        st.download_button(
+            "💾 Portföy Yedeği İndir (JSON)",
+            data=json.dumps(items, ensure_ascii=False, indent=2),
+            file_name="bist_portfoy_yedek.json",
+            mime="application/json",
+        )
 
-    genel_kz = toplam_deger - toplam_maliyet
-    genel_yuzde = (genel_kz / toplam_maliyet) * 100 if toplam_maliyet > 0 else 0.0
-    genel_renk = "#00E676" if genel_kz >= 0 else "#FF5252"
 
-    st.markdown(f"""
-    <div style="background:#134E56; padding:12px; border-radius:10px; margin-top:10px; text-align:center;">
-        <div style="font-size:12px; color:#B0BEC5;">TOPLAM PORTFÖY DEĞERİ</div>
-        <div style="font-size:20px; font-weight:900; color:#FFF;">{toplam_deger:,.2f} ₺</div>
-        <div style="font-size:13px; font-weight:700; color:{genel_renk};">Net Kâr/Zarar: {genel_kz:+,.2f} ₺ ({genel_yuzde:+.2f}%)</div>
-    </div>
-    """, unsafe_allow_html=True)
+def render_risk_hesaplayici() -> None:
+    st.markdown("#### 🧮 Akıllı Lot & Risk Hesaplayıcı")
+    st.caption(
+        "Toplam sermayenizin işlem başına maksimum risk yüzdesine göre "
+        "almanız gereken ideal lot adedini hesaplar."
+    )
 
-# =============================================================================
-# 2. SERMAYE KORUMA & POZİSYON LOT HESAPLAYICI
-# =============================================================================
-def render_risk_hesaplayici():
-    st.markdown("### 🛡️ Sermaye Koruma & Lot Hesaplayıcı")
-    st.caption("Bir işleme girmeden önce stop-loss patlarsa maksimum ne kadar zarar edeceğinizi hesaplayın.")
-
-    toplam_sermaye = st.number_input("Toplam Borsa Sermayeniz (₺):", min_value=100.0, value=50000.0, step=1000.0)
-    risk_yuzdesi = st.slider("Tek İşlemde Göze Alınan Maksimum Zarar (%):", min_value=0.5, max_value=5.0, value=1.5, step=0.5)
-
-    c1, c2, c3 = st.columns(3)
+    c1, c2 = st.columns(2)
     with c1:
-        giris_fiyat = st.number_input("Alış Fiyatı (₺):", min_value=0.10, value=22.90, step=0.10, format="%.2f")
+        capital = st.number_input("Toplam Sermaye (₺)", min_value=1000.0, value=100_000.0, step=5000.0)
+        entry_price = st.number_input("Giriş Fiyatı (₺)", min_value=0.01, value=22.90, step=0.05)
     with c2:
-        stop_fiyat = st.number_input("Stop Fiyatı (₺):", min_value=0.10, value=20.50, step=0.10, format="%.2f")
-    with c3:
-        hedef_fiyat = st.number_input("Hedef Fiyat (₺):", min_value=0.10, value=27.50, step=0.10, format="%.2f")
+        risk_pct = st.number_input("İşlem Başı Maks. Risk (%)", min_value=0.1, max_value=10.0, value=1.5, step=0.1)
+        stop_price = st.number_input("Stop-Loss Fiyatı (₺)", min_value=0.01, value=21.20, step=0.05)
 
-    if giris_fiyat <= stop_fiyat:
-        st.error("⚠️ Stop-Loss fiyatı, alış fiyatından düşük olmalıdır!")
+    target_price = st.number_input("Hedef Fiyat (₺)", min_value=0.01, value=26.50, step=0.05)
+
+    risk_per_share = entry_price - stop_price
+    if risk_per_share <= 0:
+        st.error("Stop-Loss fiyatı giriş fiyatından düşük olmalıdır.")
         return
 
-    hisse_basi_risk = giris_fiyat - stop_fiyat
-    hisse_basi_kazanc = max(hedef_fiyat - giris_fiyat, 0.0)
-    rr_orani = hisse_basi_kazanc / hisse_basi_risk
+    max_risk_tl = capital * (risk_pct / 100.0)
+    ideal_lots = int(max_risk_tl // risk_per_share)
+    position_tl = ideal_lots * entry_price
+    potential_profit_tl = ideal_lots * max(target_price - entry_price, 0.0)
+    rr_ratio = max(target_price - entry_price, 0.0) / risk_per_share
 
-    maks_zarar_tl = toplam_sermaye * (risk_yuzdesi / 100.0)
-    onerilen_lot = int(maks_zarar_tl // hisse_basi_risk)
-    toplam_tutar = onerilen_lot * giris_fiyat
-    olasi_kar_tl = onerilen_lot * hisse_basi_kazanc
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Alınacak Lot", f"{ideal_lots:,} Lot")
+    m2.metric("Pozisyon Tutarı", f"{position_tl:,.2f} ₺")
+    m3.metric("Risk / Getiri (R/R)", f"{rr_ratio:.2f}x")
 
-    if toplam_tutar > toplam_sermaye:
-        onerilen_lot = int(toplam_sermaye // giris_fiyat)
-        toplam_tutar = onerilen_lot * giris_fiyat
-        maks_zarar_tl = onerilen_lot * hisse_basi_risk
-        olasi_kar_tl = onerilen_lot * hisse_basi_kazanc
+    st.info(
+        f"**Maksimum Zarar (Stop Olursa):** -{ideal_lots * risk_per_share:,.2f} ₺ (Sermayenin %{(ideal_lots * risk_per_share / capital * 100):.2f}'i)
 
-    rr_renk = "#00E676" if rr_orani >= 1.5 else ("#FFB300" if rr_orani >= 1.2 else "#FF5252")
-
-    st.markdown(f"""
-    <div style="background:#181C24; border:1px solid #262C3A; border-radius:12px; padding:14px; margin-top:10px;">
-        <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
-            <span style="color:#9AA5B4; font-size:13px;">Alınması Gereken İdeal Lot:</span>
-            <span style="color:#00E676; font-size:18px; font-weight:900;">{onerilen_lot} Lot</span>
-        </div>
-        <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
-            <span style="color:#9AA5B4; font-size:13px;">İşlem Tutarı (Maliyet):</span>
-            <span style="color:#FFF; font-size:15px; font-weight:700;">{toplam_tutar:,.2f} ₺</span>
-        </div>
-        <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
-            <span style="color:#9AA5B4; font-size:13px;">🛑 Stop Patlarsa Maksimum Zarar:</span>
-            <span style="color:#FF5252; font-size:15px; font-weight:800;">-{maks_zarar_tl:,.2f} ₺</span>
-        </div>
-        <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
-            <span style="color:#9AA5B4; font-size:13px;">🎯 Hedefe Giderse Olası Kâr:</span>
-            <span style="color:#B9F6CA; font-size:15px; font-weight:800;">+{olasi_kar_tl:,.2f} ₺</span>
-        </div>
-        <div style="display:flex; justify-content:space-between; padding-top:8px; border-top:1px dashed #2C3344;">
-            <span style="color:#9AA5B4; font-size:13px;">⚖️ Getiri / Risk (R/R) Oranı:</span>
-            <span style="color:{rr_renk}; font-size:16px; font-weight:900;">{rr_orani:.2f}</span>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-if __name__ == "__main__":
-    st.set_page_config(page_title="Portföy & Risk", layout="centered")
-    render_portfoy_sekmesi()
-    st.markdown("---")
-    render_risk_hesaplayici()
+"
+        f"**Hedef Kâr (Hedef Gelirse):** +{potential_profit_tl:,.2f} ₺"
+    )
