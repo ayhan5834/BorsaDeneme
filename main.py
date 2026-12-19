@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 import ta
 import yfinance as yf
@@ -298,6 +299,136 @@ def get_yahoo_intraday(
         return None
 
 
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_isyatirim_history(
+    symbol: str,
+    bust: int = 0,
+) -> pd.DataFrame | None:
+    """
+    İş Yatırım'ın tarihsel günlük verisini alır.
+    Bu kaynak Yahoo'nun geride kalabildiği günlerde son kapanışı
+    ve OHLC barını tamamlamak için öncelikli kullanılır.
+    """
+    _ = bust
+    try:
+        today = get_tr_now().date()
+        start_date = today - dt.timedelta(days=420)
+
+        start_text = start_date.strftime("%d-%m-%Y")
+        end_text = today.strftime("%d-%m-%Y")
+
+        url = (
+            "https://www.isyatirim.com.tr/"
+            "_layouts/15/Isyatirim.Website/Common/Data.aspx/HisseTekil"
+        )
+
+        response = requests.get(
+            url,
+            params={
+                "hisse": _clean_symbol(symbol),
+                "startdate": start_text,
+                "enddate": end_text + ".json",
+            },
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "application/json, text/plain, */*",
+                "Cache-Control": "no-cache",
+            },
+            timeout=12,
+        )
+        response.raise_for_status()
+
+        payload = response.json()
+        records = payload.get("value", []) if isinstance(payload, dict) else []
+        if not records:
+            return None
+
+        raw = pd.DataFrame(records)
+        if raw.empty:
+            return None
+
+        # İş Yatırım alan isimlerini olası yazım varyasyonlarıyla eşleştir.
+        aliases = {
+            "Date": ("HGDG_TARIH", "TARIH", "DATE"),
+            "Open": ("HGDG_ACILIS", "ACILIS", "OPEN"),
+            "High": ("HGDG_YUKSEK", "YUKSEK", "HIGH"),
+            "Low": ("HGDG_DUSUK", "DUSUK", "LOW"),
+            "Close": ("HGDG_KAPANIS", "KAPANIS", "CLOSE"),
+            "Volume": ("HGDG_HACIM", "HACIM", "VOLUME"),
+        }
+
+        upper_lookup = {str(col).upper(): col for col in raw.columns}
+        mapped = {}
+
+        for target, candidates in aliases.items():
+            found = next(
+                (
+                    upper_lookup[name]
+                    for name in candidates
+                    if name in upper_lookup
+                ),
+                None,
+            )
+            if found is not None:
+                mapped[target] = raw[found]
+
+        if "Date" not in mapped or "Close" not in mapped:
+            logging.warning(
+                "İş Yatırım tarihsel verisinde tarih/kapanış alanı bulunamadı. Alanlar: %s",
+                list(raw.columns),
+            )
+            return None
+
+        data = pd.DataFrame(mapped)
+        data["Date"] = pd.to_datetime(
+            data["Date"],
+            errors="coerce",
+            dayfirst=True,
+        )
+
+        for col in ("Open", "High", "Low", "Close", "Volume"):
+            if col in data.columns:
+                data[col] = data[col].map(parse_turkish_number)
+
+        data = data.dropna(subset=["Date", "Close"]).copy()
+        data = data[data["Close"] > 0]
+
+        if data.empty:
+            return None
+
+        data = data.set_index("Date").sort_index()
+        data.index = pd.DatetimeIndex(data.index).tz_localize(None)
+
+        # Teknik göstergeler için OHLC şarttır. Kaynak bu alanları
+        # döndürmediyse sentetik mum üretmek yerine Yahoo'ya dön.
+        required = ["Open", "High", "Low", "Close"]
+        if not all(col in data.columns for col in required):
+            return None
+
+        if "Volume" not in data.columns:
+            data["Volume"] = np.nan
+
+        data["Volume"] = pd.to_numeric(
+            data["Volume"], errors="coerce"
+        ).fillna(0)
+
+        data = data[["Open", "High", "Low", "Close", "Volume"]]
+        data = data.dropna(subset=["Open", "High", "Low", "Close"])
+
+        if data.empty:
+            return None
+
+        data.attrs["source"] = "İş Yatırım tarihsel veri"
+        return data
+
+    except Exception:
+        logging.exception(
+            "İş Yatırım tarihsel veri alınamadı: %s", symbol
+        )
+        return None
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def get_yahoo_daily_fallback(
     symbol: str,
@@ -306,6 +437,14 @@ def get_yahoo_daily_fallback(
     """Son günlük mumları getirir."""
     _ = bust
 
+    # Önce İş Yatırım tarihsel kapanışını dene.
+    isyatirim_data = get_isyatirim_history(symbol, bust)
+    if isyatirim_data is not None and not isyatirim_data.empty:
+        recent = isyatirim_data.tail(10).copy()
+        recent.attrs["source"] = "İş Yatırım tarihsel veri"
+        return recent
+
+    # İş Yatırım erişilemezse Yahoo yedeği.
     try:
         raw = yf.download(
             symbol,
@@ -326,7 +465,9 @@ def get_yahoo_daily_fallback(
         if data.empty:
             return None
 
-        return data.sort_index()
+        data = data.sort_index()
+        data.attrs["source"] = "Yahoo Finance"
+        return data
 
     except Exception:
         logging.exception(
@@ -344,6 +485,13 @@ def get_historical_data(
     _ = bust
 
     try:
+        isyatirim_data = get_isyatirim_history(symbol, bust)
+        if (
+            isyatirim_data is not None
+            and len(isyatirim_data) >= 60
+        ):
+            return isyatirim_data.sort_index()
+
         raw = yf.download(
             _yahoo_symbol(symbol),
             period="1y",
@@ -476,6 +624,7 @@ def get_live_price(
     daily = get_yahoo_daily_fallback(yf_symbol, bust)
 
     if daily is not None and not daily.empty:
+        daily_source = daily.attrs.get("source", "Yahoo Finance")
         price = parse_turkish_number(
             daily["Close"].iloc[-1]
         )
@@ -506,7 +655,7 @@ def get_live_price(
             return (
                 price,
                 pct,
-                "Son günlük kapanış · Yahoo",
+                f"Son günlük kapanış · {daily_source}",
                 False,
                 time_text,
                 True,
