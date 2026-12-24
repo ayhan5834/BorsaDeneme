@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
 """
 Portföy ve Lot/Risk Hesaplayıcı Modülü
-- Portföydeki hisselerin güncel fiyatlarını çok katmanlı BIST veri motorundan (TradingView + Bigpara + İş Yatırım)
-  otomatik çeker.
-- Anlık Kâr/Zarar (₺ ve %), Portföy Ağırlığı ve Stop-Loss mesafesini hesaplar.
-- CSV / JSON kalıcı yedekleme ve geri yükleme desteği sunar.
+- Portföydeki hisselerin güncel fiyatlarını TradingView üzerinden otomatik çeker.
+- Anlık Kâr/Zarar (₺ ve %) ve Stop-Loss mesafesini hesaplar.
+- JSON kalıcı yedekleme ve geri yükleme desteği sunar.
 """
 
 from __future__ import annotations
@@ -18,10 +17,31 @@ import requests
 import streamlit as st
 
 PORTFOLIO_FILE = "bist_portfoy_kayit.json"
+SYMBOLS_JSON_FILE = "bist_hisseler.json"
 
 
 def _clean_symbol(symbol: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", symbol.strip().upper().replace(".IS", ""))
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _load_bist_symbols() -> list[str]:
+    """648 hisselik JSON dosyası varsa sembol listesini yükler."""
+    if os.path.exists(SYMBOLS_JSON_FILE):
+        try:
+            with open(SYMBOLS_JSON_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+                items = raw.get("data", []) if isinstance(raw, dict) else raw
+                syms = [
+                    str(x["s"]).replace("BIST:", "").strip().upper()
+                    for x in items
+                    if isinstance(x, dict) and "s" in x
+                ]
+                if syms:
+                    return sorted(set(syms))
+        except Exception:
+            pass
+    return []
 
 
 def _load_portfolio() -> list[dict]:
@@ -84,11 +104,15 @@ def _fetch_bulk_prices(symbols: tuple[str, ...]) -> dict[str, dict]:
 def render_portfoy_sekmesi() -> None:
     st.markdown("#### 💼 Canlı Portföy Takibi")
     items = _load_portfolio()
+    bist_symbols = _load_bist_symbols()
 
     with st.form("portfoy_ekle_form", clear_on_submit=True):
         c1, c2 = st.columns(2)
         with c1:
-            sym_in = st.text_input("Hisse Kodu", placeholder="Örn: MIATK")
+            if bist_symbols:
+                sym_in = st.selectbox("Hisse Kodu", options=bist_symbols, index=0)
+            else:
+                sym_in = st.text_input("Hisse Kodu", placeholder="Örn: MIATK")
             lot_in = st.number_input("Lot Adedi", min_value=1, value=100, step=1)
         with c2:
             cost_in = st.number_input("Maliyet (₺)", min_value=0.01, value=20.00, step=0.05, format="%.2f")
@@ -131,7 +155,7 @@ def render_portfoy_sekmesi() -> None:
     total_cost = 0.0
     total_value = 0.0
 
-    for idx, r in enumerate(items):
+    for r in items:
         sym = r["symbol"]
         lot = r["lot"]
         cost = r["cost"]
@@ -174,7 +198,6 @@ def render_portfoy_sekmesi() -> None:
 
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-    # Silme & JSON Dışa Aktarma
     col_d1, col_d2 = st.columns(2)
     with col_d1:
         del_sym = st.selectbox("Silinecek Hisse", options=[r["symbol"] for r in items])
@@ -225,8 +248,7 @@ def render_risk_hesaplayici() -> None:
     m3.metric("Risk / Getiri (R/R)", f"{rr_ratio:.2f}x")
 
     st.info(
-        f"**Maksimum Zarar (Stop Olursa):** -{ideal_lots * risk_per_share:,.2f} ₺ (Sermayenin %{(ideal_lots * risk_per_share / capital * 100):.2f}'i)
-
-"
+        f"**Maksimum Zarar (Stop Olursa):** -{ideal_lots * risk_per_share:,.2f} ₺ "
+        f"(Sermayenin %{(ideal_lots * risk_per_share / capital * 100):.2f}'i)\n\n"
         f"**Hedef Kâr (Hedef Gelirse):** +{potential_profit_tl:,.2f} ₺"
     )
